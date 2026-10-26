@@ -1,0 +1,22 @@
+{
+  "name": "my-desktop",
+  "version": "0.1.0",
+  "description": "桌面小家 —— 自制 Windows 桌面",
+  "main": "src/main.js",
+  "private": true,
+  "scripts": {
+    "postinstall": "node scripts/brand-dev-exe.js",
+    "brand": "node scripts/brand-dev-exe.js --force",
+    "start": "electron .",
+    "dev": "electron . --window",
+    "build:menu": "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe /nologo /target:winexe /out:native\\ShellMenu.exe native\\ShellMenu.cs"
+  },
+  "devDependencies": {
+    "electron": "^44.5.1",
+    "rcedit": "^5.0.1"
+  },
+  "dependencies": {
+    "koffi": "^3.3.2",
+    "three": "^0.170.0"
+  }
+}

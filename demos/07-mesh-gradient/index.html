@@ -1,0 +1,102 @@
+<!doctype html><html><head><meta charset="utf-8">
+<link rel="stylesheet" href="../_shared/frame.css">
+<style>
+.ico{position:absolute;left:105px;top:352px;width:210px;height:190px;animation:fl 6s ease-in-out infinite;pointer-events:none;filter:drop-shadow(0 18px 18px rgba(0,0,30,.28))}
+.ico svg{width:100%;height:100%;overflow:visible}
+@keyframes fl{0%,100%{transform:translateY(0) rotate(-1deg)}50%{transform:translateY(-9px) rotate(1deg)}}
+.drop{animation:dr 1.1s linear infinite}
+@keyframes dr{0%{transform:translateY(-14px);opacity:0}25%{opacity:1}100%{transform:translateY(46px);opacity:0}}
+.flk{animation:fk 5s ease-in-out infinite;transform-box:fill-box;transform-origin:center}
+@keyframes fk{0%,100%{transform:translateY(-6px) rotate(0)}50%{transform:translateY(30px) rotate(90deg)}}
+.rays{animation:sp 40s linear infinite;transform-origin:100px 95px}
+@keyframes sp{to{transform:rotate(360deg)}}
+.vig{position:absolute;inset:0;background:linear-gradient(180deg,rgba(0,0,0,.28) 0,rgba(0,0,0,.12) 55%,rgba(0,0,0,0) 100%)}
+</style>
+</head><body>
+<script type="module">
+const PAL = {
+  sunny:  [[0.12,0.42,0.90],[0.30,0.62,0.97],[1.0,0.66,0.30],[0.45,0.70,1.0],[1.0,0.74,0.42]],
+  cloudy: [[0.26,0.33,0.44],[0.42,0.52,0.64],[0.60,0.68,0.76],[0.33,0.40,0.55],[0.50,0.56,0.62]],
+  rain:   [[0.04,0.09,0.24],[0.08,0.20,0.42],[0.14,0.32,0.54],[0.05,0.14,0.32],[0.20,0.26,0.50]],
+  snow:   [[0.55,0.76,0.92],[0.80,0.90,0.97],[0.38,0.60,0.84],[0.92,0.96,1.0],[0.62,0.72,0.92]],
+};
+const VS = `attribute vec2 p;varying vec2 uv;void main(){uv=p*.5+.5;gl_Position=vec4(p,0.,1.);}`;
+const FS = `precision highp float;varying vec2 uv;uniform float t;uniform vec2 res;uniform vec3 c[5];
+float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+float n(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y);}
+float fbm(vec2 p){float a=.5,s=0.;for(int i=0;i<4;i++){s+=a*n(p);p=p*2.03+7.1;a*=.5;}return s;}
+void main(){
+  vec2 q=uv*vec2(res.x/res.y,1.)*1.3;
+  float tt=t*.06;
+  vec2 w=vec2(fbm(q+vec2(tt,-tt*.7)),fbm(q+vec2(5.2-tt,1.3+tt)));
+  q+=(w-.5)*1.6;
+  vec3 col=c[0];
+  for(int i=0;i<5;i++){
+    float fi=float(i);
+    vec2 pos=vec2(.5+.55*sin(tt*(1.+fi*.37)+fi*2.1),.5+.5*cos(tt*(.8+fi*.29)+fi*1.7));
+    pos*=vec2(res.x/res.y,1.)*1.3;
+    float d=length(q-pos);
+    float wgt=smoothstep(1.1,0.0,d);
+    col=mix(col,c[i],wgt*wgt*(3.-2.*wgt)*.9);
+  }
+  float g=h(uv*res+fract(t)*91.)-.5;
+  col+=g*.045;
+  col*=1.-.25*length(uv-.5);
+  gl_FragColor=vec4(col,1.);
+}`;
+function gl(el, kind){
+  const cv=document.createElement('canvas');cv.width=420;cv.height=560;el.appendChild(cv);
+  const g=cv.getContext('webgl');
+  const sh=(ty,s)=>{const o=g.createShader(ty);g.shaderSource(o,s);g.compileShader(o);if(!g.getShaderParameter(o,g.COMPILE_STATUS))console.error(g.getShaderInfoLog(o));return o;};
+  const pr=g.createProgram();g.attachShader(pr,sh(g.VERTEX_SHADER,VS));g.attachShader(pr,sh(g.FRAGMENT_SHADER,FS));g.linkProgram(pr);g.useProgram(pr);
+  const b=g.createBuffer();g.bindBuffer(g.ARRAY_BUFFER,b);g.bufferData(g.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),g.STATIC_DRAW);
+  const l=g.getAttribLocation(pr,'p');g.enableVertexAttribArray(l);g.vertexAttribPointer(l,2,g.FLOAT,false,0,0);
+  g.uniform2f(g.getUniformLocation(pr,'res'),420,560);
+  g.uniform3fv(g.getUniformLocation(pr,'c'),new Float32Array(PAL[kind].flat()));
+  const ut=g.getUniformLocation(pr,'t');const off=Math.random()*50;
+  const f=(ms)=>{g.uniform1f(ut,ms/1000+off);g.drawArrays(g.TRIANGLE_STRIP,0,4);requestAnimationFrame(f);};
+  requestAnimationFrame(f);
+}
+const CLOUD = (id,top,bot,x=0,y=0,s=1) => `
+<g transform="translate(${x} ${y}) scale(${s})">
+<defs>
+<linearGradient id="${id}_g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${top}"/><stop offset="1" stop-color="${bot}"/></linearGradient>
+<clipPath id="${id}c"><circle cx="62" cy="108" r="30"/><circle cx="100" cy="82" r="42"/><circle cx="142" cy="102" r="32"/><rect x="40" y="100" width="124" height="38" rx="19"/></clipPath>
+<radialGradient id="${id}h" cx=".35" cy=".15" r=".7"><stop offset="0" stop-color="#fff" stop-opacity=".95"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+<filter id="${id}b"><feGaussianBlur stdDeviation="6"/></filter>
+</defs>
+<g clip-path="url(#${id}c)">
+<rect x="0" y="30" width="220" height="130" fill="url(#${id}_g)"/>
+<ellipse cx="100" cy="150" rx="90" ry="22" fill="#2a3c66" opacity=".35" filter="url(#${id}b)"/>
+<ellipse cx="96" cy="66" rx="48" ry="30" fill="url(#${id}h)"/>
+<circle cx="140" cy="88" r="16" fill="#fff" opacity=".35" filter="url(#${id}b)"/>
+</g></g>`;
+const SUN = `
+<defs>
+<radialGradient id="sg" cx=".35" cy=".28" r=".85"><stop offset="0" stop-color="#fffbe0"/><stop offset=".35" stop-color="#ffd55a"/><stop offset="1" stop-color="#ff8a1f"/></radialGradient>
+<radialGradient id="sglow"><stop offset="0" stop-color="#ffcf70" stop-opacity=".7"/><stop offset="1" stop-color="#ffcf70" stop-opacity="0"/></radialGradient>
+<linearGradient id="ray" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe9a0"/><stop offset="1" stop-color="#ffa63a"/></linearGradient>
+</defs>
+<circle cx="100" cy="95" r="95" fill="url(#sglow)"/>
+<g class="rays">${Array.from({length:12},(_,i)=>`<rect x="94" y="4" width="12" height="26" rx="6" fill="url(#ray)" transform="rotate(${i*30} 100 95)" opacity=".9"/>`).join('')}</g>
+<circle cx="100" cy="95" r="48" fill="url(#sg)"/>
+<ellipse cx="86" cy="72" rx="22" ry="13" fill="#fff" opacity=".55" transform="rotate(-25 86 72)"/>
+<path d="M58 110a48 48 0 0 0 84 22a52 52 0 0 1-84-22z" fill="#d9540a" opacity=".3"/>`;
+const drops = (n)=>Array.from({length:n},(_,i)=>`<g class="drop" style="animation-delay:${-i*.27}s"><rect x="${58+i*18+(i%2)*4}" y="132" width="5" height="17" rx="2.5" fill="#cfe8ff" opacity=".9" transform="rotate(12 ${58+i*18} 132)"/></g>`).join('');
+const flakes = (n)=>Array.from({length:n},(_,i)=>`<circle class="flk" style="animation-delay:${-i*.7}s;animation-duration:${4+i%3}s" cx="${60+i*17}" cy="${140+(i%2)*6}" r="${3+(i%3)}" fill="#fff"/>`).join('');
+const ICON = {
+  sunny: SUN,
+  cloudy: CLOUD('a','#ffffff','#b8c6dc',20,-10,1) + CLOUD('b','#f4f8ff','#9fb2cf',-34,36,.7).replace('<g ','<g opacity=".95" '),
+  rain: drops(7) + CLOUD('r','#e6eefb','#7f93b6',5,-22,1),
+  snow: flakes(7) + CLOUD('sn','#ffffff','#c2d4ee',5,-22,1),
+};
+window.DEMO = { name: '07 苹果天气风 · 网格渐变 + 立体图标', mount(el, kind){
+  el.style.background='#222';
+  gl(el, kind);
+  el.insertAdjacentHTML('beforeend', `<div class="vig"></div><div class="ico"><svg viewBox="0 0 200 190">${ICON[kind]}</svg></div>`);
+  if(kind==='sunny'&&!window.__fps){window.__fps=1;let n=0,t0=performance.now();const f=()=>{n++;const t=performance.now();if(t-t0>=3000){console.log('FPS '+(n*1000/(t-t0)).toFixed(1));return;}requestAnimationFrame(f);};requestAnimationFrame(f);}
+}};
+</script>
+<script src="../_shared/frame.js"></script>
+</body></html>

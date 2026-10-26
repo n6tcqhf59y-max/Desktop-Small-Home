@@ -1,0 +1,164 @@
+<!doctype html><html><head><meta charset="utf-8">
+<link rel="stylesheet" href="../_shared/frame.css">
+</head><body>
+<script>
+// 物理天空：Rayleigh + Mie 单次散射（Nishita 式光线步进），FBM 云受天光/太阳光着色，远山大气透视
+const FS = `precision highp float;
+uniform vec2 R; uniform float T; uniform int K; uniform float seed;
+uniform vec3 SUN; uniform float pitch; uniform float cover; uniform float expo; uniform float gray; uniform float fog;
+float hash(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+float noise(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y); }
+float fbm(vec2 p){ float s=0.,a=.5; mat2 m=mat2(1.6,1.2,-1.2,1.6); for(int i=0;i<6;i++){ s+=a*noise(p); p=m*p; a*=.5;} return s; }
+const float PI=3.14159265, RE=6360., RA=6420., HR=7.994, HM=1.2;
+const vec3 bR=vec3(5.8e-3,13.5e-3,33.1e-3); const float bM=21e-3;
+float isect(vec3 o, vec3 d, float r){ float b=dot(o,d); float c=dot(o,o)-r*r; return -b+sqrt(max(b*b-c,0.)); }
+vec3 sky(vec3 d, vec3 sun){
+  vec3 o=vec3(0.,RE+.05,0.);
+  float tmax=isect(o,d,RA);
+  float mu=dot(d,sun); float g=.76;
+  float pR=3./(16.*PI)*(1.+mu*mu);
+  float pM=3./(8.*PI)*((1.-g*g)*(1.+mu*mu))/((2.+g*g)*pow(1.+g*g-2.*g*mu,1.5));
+  vec3 sumR=vec3(0.),sumM=vec3(0.); float oR=0.,oM=0.;
+  for(int i=0;i<12;i++){
+    float u=(float(i)+.5)/12.; float t=tmax*u*u; float dt=tmax*2.*u/12.;
+    vec3 p=o+d*t; float h=length(p)-RE;
+    float hr=exp(-h/HR)*dt, hm=exp(-h/HM)*dt; oR+=hr; oM+=hm;
+    float tl=isect(p,sun,RA); float lR=0.,lM=0.;
+    for(int j=0;j<4;j++){ vec3 q=p+sun*tl*(float(j)+.5)/4.; float hq=length(q)-RE; lR+=exp(-hq/HR)*tl/4.; lM+=exp(-hq/HM)*tl/4.; }
+    vec3 tau=bR*(oR+lR)+bM*1.1*(oM+lM);
+    vec3 att=exp(-tau);
+    sumR+=hr*att; sumM+=hm*att;
+  }
+  return 20.*(sumR*bR*pR+sumM*bM*pM*.55);
+}
+vec3 sunTrans(vec3 sun){ float a=1./max(sun.y+.06,.05); return exp(-(bR*HR+bM*1.1*HM)*a); }
+float cdens(vec2 p){
+  float n=fbm(p+vec2(T*.02,seed));
+  float c=1.-cover;
+  return smoothstep(c-.02,c+.22,n);
+}
+float ridge(float x,float s,float a){ return (fbm(vec2(x*s+seed,a))-.35)*a; }
+void main(){
+  vec2 fc=gl_FragCoord.xy; float asp=R.x/R.y; vec2 n=fc/R;
+  float fovT=tan(radians(36.));
+  vec3 d=vec3((n.x-.5)*asp*2.*fovT,(n.y-.5)*2.*fovT,1.);
+  float cp=cos(pitch),sp=sin(pitch);
+  d=vec3(d.x, d.y*cp+d.z*sp, -d.y*sp+d.z*cp); d=normalize(d);
+  vec3 sun=normalize(SUN);
+  vec3 st=sunTrans(sun);
+  vec3 dd=normalize(vec3(d.x,max(d.y,.0015),d.z));
+  vec3 col=sky(dd,sun);
+  float sunDot=dot(d,sun);
+  float disc=smoothstep(.9995,.99985,sunDot);
+  vec3 L=st*(K==1||K==2?.0:1.)*disc*60.;
+  if(K==3) L=st*disc*18.;
+  col+=L;
+  vec3 hzc=sky(normalize(vec3(d.x,.01,d.z)),sun);
+  // 云
+  if(d.y>0.){
+    vec2 cp2=d.xz/(d.y+.12);
+    vec2 q=cp2*vec2(.8,1.3)*1.3;
+    float dn=cdens(q);
+    float dn2=cdens(q+normalize(sun.xz+1e-4)*.09);
+    float shade=clamp(.55+(dn-dn2)*5.5,0.,1.);
+    float thick=dn;
+    vec3 amb=sky(normalize(vec3(.3,.9,.2)),sun)*1.15+.05;
+    vec3 sunLight=st*(K==2?.25:1.)*2.4;
+    vec3 ccol=amb*(.7+.3*thick)+sunLight*shade*(1.-.55*thick)*.9;
+    if(K==3) ccol=mix(ccol,ccol*vec3(1.,.8,.85),.5);
+    ccol+=st*pow(max(sunDot,0.),12.)*(1.-thick)*.8*(K<2?1.:.3);
+    if(K==2) ccol*=.38;
+    if(K==1) ccol*=.92;
+    float a=dn*smoothstep(.0,.2,d.y)*(K==2?.97:.92);
+    float far=smoothstep(.35,.0,d.y);
+    ccol=mix(ccol,hzc,far*.7);
+    col=mix(col,ccol,a);
+  }
+  // 远山，大气透视
+  float hy=d.y;
+  float land=0.; vec3 lc=vec3(0.);
+  for(int l=0;l<3;l++){
+    float fl=float(l); float base=.055+.02*fl+.008*(2.-fl);
+    float h=base+ridge(d.x*2.4+fl*3.1,3.+fl*2.,.07-fl*.015);
+    if(hy<h && land<.5){
+      float k=fl/2.;
+      vec3 mt=vec3(.07,.10,.12)*(.8+.4*(1.-k));
+      float lightm=.5+.5*clamp(sun.y,0.,1.);
+      mt*=lightm;
+      float haze=clamp(.35+.6*k+fog*.2,0.,1.);
+      lc=mix(mt,hzc*.9,haze);
+      land=1.;
+    }
+  }
+  float gnd=smoothstep(.0,-.12,hy);
+  vec3 ground=mix(hzc*.6,vec3(.02,.04,.04),gnd*.8);
+  if(land<.5 && hy<.0) { lc=ground; land=1.; }
+  float fogband=exp(-max(hy,0.)*(K==2?7.:K==1?10.:14.))*fog;
+  if(land>.5) col=lc;
+  col=mix(col,hzc*(K==2?.9:1.),clamp(fogband,0.,1.)*.75);
+  if(K==2) col=mix(col,hzc*.55+vec3(.02,.03,.04),.3);
+  float lum=dot(col,vec3(.3,.59,.11));
+  col=mix(col,vec3(lum)*(K==3?vec3(1.10,.93,1.02):vec3(.95,1.,1.08)),gray);
+  if(K==2){
+    for(int l=0;l<3;l++){
+      float sc=18.+float(l)*13.; float spd=1.8+float(l)*.8;
+      vec2 g=vec2(n.x*asp+n.y*.2,n.y)*vec2(sc,sc*.22); g.y+=T*spd*3.+float(l)*7.;
+      vec2 id=floor(g),f=fract(g); float h=hash(id+float(l)*13.1);
+      float x=abs(f.x-h)*(sc*.5);
+      float s=smoothstep(.12,.0,x)*smoothstep(0.,.3,f.y)*smoothstep(1.,.35,f.y)*step(.5,hash(id+5.));
+      col+=vec3(.6,.68,.8)*s*.7*(1.-float(l)*.2);
+    }
+  }
+  vec3 snow=vec3(0.);
+  if(K==3){
+    for(int l=0;l<4;l++){
+      float sc=9.+float(l)*7.;
+      vec2 g=vec2(n.x*asp,n.y)*sc; g.y+=T*(.45+.25*float(l)); g.x+=sin(T*.6+float(l)*2.+g.y*.7)*.35;
+      vec2 id=floor(g),f=fract(g)-.5; float h=hash(id+float(l)*9.3);
+      vec2 off=vec2(h-.5,fract(h*7.1)-.5)*.5;
+      float r=.09+.06*fract(h*3.7);
+      float s=smoothstep(r,r*.2,length(f-off))*step(.35,hash(id+2.));
+      snow+=vec3(1.,.97,1.)*s*(.5+.1*float(l));
+    }
+  }
+  if(K==3) col=max(col,vec3(.30,.26,.34)*(.6+.6*n.y));
+  col=1.-exp(-col*expo);
+  col+=snow*.9;
+  float vig=smoothstep(1.3,.35,length((n-.5)*vec2(1.,1.1)));
+  col*=mix(.8,1.,vig);
+  col*=mix(.74,1.,smoothstep(0.,.55,n.y))*.98;
+  gl_FragColor=vec4(col,1.);
+}`;
+const PRESET = {
+  sunny:  { sun:[.25,.64,.73], pitch:.50, cover:.40, expo:1.5, gray:0,   fog:.5 },
+  cloudy: { sun:[.2,.55,.8],   pitch:.50, cover:.72, expo:1.4, gray:.2, fog:.6 },
+  rain:   { sun:[.1,.65,.75],  pitch:.50, cover:1.0, expo:1.5, gray:.55, fog:1.0 },
+  snow:   { sun:[-.30,.26,.92],pitch:.50, cover:.55, expo:1.0, gray:.45, fog:.7 },
+};
+let frames=0, t0=performance.now(), logged=false;
+function fpsTick(){ frames++; const t=performance.now(); if(!logged&&t-t0>3000){logged=true;console.log('FPS '+(frames/((t-t0)/1000)).toFixed(1));} }
+window.DEMO={ name:'10 物理天空（大气散射）',
+ mount(el,kind){
+  const P=PRESET[kind]; const K={sunny:0,cloudy:1,rain:2,snow:3}[kind];
+  const c=document.createElement('canvas'); const dpr=Math.min(devicePixelRatio||1,1.5);
+  c.width=420*dpr; c.height=560*dpr; c.style.cssText='position:absolute;inset:0;width:100%;height:100%';
+  el.appendChild(c);
+  const gl=c.getContext('webgl');
+  const sh=(t,s)=>{const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))console.error(gl.getShaderInfoLog(o));return o;};
+  const p=gl.createProgram();
+  gl.attachShader(p,sh(gl.VERTEX_SHADER,'attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}'));
+  gl.attachShader(p,sh(gl.FRAGMENT_SHADER,FS)); gl.linkProgram(p); gl.useProgram(p);
+  const b=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,b);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+  const a=gl.getAttribLocation(p,'a'); gl.enableVertexAttribArray(a); gl.vertexAttribPointer(a,2,gl.FLOAT,false,0,0);
+  const U=n=>gl.getUniformLocation(p,n);
+  gl.uniform2f(U('R'),c.width,c.height); gl.uniform1i(U('K'),K); gl.uniform1f(U('seed'),K*3.7+1.3);
+  gl.uniform3f(U('SUN'),...P.sun); gl.uniform1f(U('pitch'),P.pitch); gl.uniform1f(U('cover'),P.cover);
+  gl.uniform1f(U('expo'),P.expo); gl.uniform1f(U('gray'),P.gray); gl.uniform1f(U('fog'),P.fog);
+  const uT=U('T'); const start=performance.now();
+  (function loop(){ gl.uniform1f(uT,(performance.now()-start)/1000+4); gl.drawArrays(gl.TRIANGLES,0,3); if(kind==='sunny')fpsTick(); requestAnimationFrame(loop); })();
+ }};
+</script>
+<script src="../_shared/frame.js"></script>
+</body></html>

@@ -1,0 +1,270 @@
+<!doctype html><html><head><meta charset="utf-8">
+<link rel="stylesheet" href="../_shared/frame.css">
+</head><body>
+<script type="module">
+const VS = `#version 300 es
+in vec2 p; void main(){ gl_Position = vec4(p,0.,1.); }`;
+
+const FS = `#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+uniform vec2 uRes;
+uniform float uTime;
+uniform int uKind;      // 0 sunny 1 cloudy 2 rain 3 snow
+uniform float uOff;     // wallpaper x offset
+uniform vec3 uDrops;    // static, layer1, layer2
+out vec4 o;
+
+#define S(a,b,t) smoothstep(a,b,t)
+vec3 N13(float p){
+  vec3 p3 = fract(vec3(p) * vec3(.1031,.11369,.13787));
+  p3 += dot(p3, p3.yzx + 19.19);
+  return fract(vec3((p3.x+p3.y)*p3.z, (p3.x+p3.z)*p3.y, (p3.y+p3.z)*p3.x));
+}
+float N(float t){ return fract(sin(t*12345.564)*7658.76); }
+float Saw(float b,float t){ return S(0.,b,t)*S(1.,b,t); }
+float h21(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+float vn(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f);
+  return mix(mix(h21(i),h21(i+vec2(1,0)),f.x),mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),f.x),f.y); }
+float fbm(vec2 p){ float a=.5,s=0.; for(int i=0;i<5;i++){ s+=a*vn(p); p=p*2.03+vec2(17.,9.); a*=.5;} return s; }
+
+vec2 DropLayer2(vec2 uv, float t){
+  vec2 UV=uv;
+  uv.y += t*.75;
+  vec2 a=vec2(6.,1.);
+  vec2 grid=a*2.;
+  vec2 id=floor(uv*grid);
+  float colShift=N(id.x);
+  uv.y+=colShift;
+  id=floor(uv*grid);
+  vec3 n=N13(id.x*35.2+id.y*2376.1);
+  vec2 st=fract(uv*grid)-vec2(.5,0);
+  float x=n.x-.5;
+  float y=UV.y*20.;
+  float wiggle=sin(y+sin(y));
+  x+=wiggle*(.5-abs(x))*(n.z-.5);
+  x*=.7;
+  float ti=fract(t+n.z);
+  y=(Saw(.85,ti)-.5)*.9+.5;
+  vec2 p=vec2(x,y);
+  float d=length((st-p)*a.yx);
+  float mainDrop=S(.4,.0,d);
+  float r=sqrt(S(1.,y,st.y));
+  float cd=abs(st.x-x);
+  float trail=S(.23*r,.15*r*r,cd);
+  float trailFront=S(-.02,.02,st.y-y);
+  trail*=trailFront*r*r;
+  y=UV.y;
+  y=fract(y*10.)+(st.y-.5);
+  float dd=length(st-vec2(x,y));
+  float droplets=S(.3,0.,dd);
+  float m=mainDrop+droplets*r*trailFront;
+  return vec2(m,trail);
+}
+float StaticDrops(vec2 uv,float t){
+  uv*=40.;
+  vec2 id=floor(uv);
+  uv=fract(uv)-.5;
+  vec3 n=N13(id.x*107.45+id.y*3543.654);
+  vec2 p=(n.xy-.5)*.7;
+  float d=length(uv-p);
+  float fade=Saw(.025,fract(t+n.z));
+  return S(.3,0.,d)*fract(n.z*10.)*fade;
+}
+vec2 Drops(vec2 uv,float t){
+  float m1=StaticDrops(uv,t)*uDrops.x;
+  vec2 m2=DropLayer2(uv,t)*uDrops.y;
+  vec2 m3=DropLayer2(uv*1.85,t)*uDrops.z;
+  float c=m1+m2.x+m3.x;
+  c=S(.3,1.,c);
+  return vec2(c,max(m2.y,m3.y));
+}
+
+float snowLayer(vec2 uv,float t,float scale,float speed,float sz){
+  uv*=scale; uv.y+=t*speed; uv.x+=sin(t*.3+uv.y*.7)*.3+t*.05*speed;
+  vec2 id=floor(uv); vec2 f=fract(uv)-.5;
+  vec3 n=N13(id.x*13.1+id.y*71.7);
+  vec2 p=(n.xy-.5)*.6;
+  float d=length(f-p);
+  return S(sz,sz*.2,d)*step(.35,n.z);
+}
+
+void main(){
+  vec2 frag=gl_FragCoord.xy;
+  vec2 uv=(frag-.5*uRes)/uRes.y;       // y up
+  vec2 uvs=vec2(uv.x,-uv.y);           // y down
+  vec2 q=frag/uRes;
+  float T=mod(uTime,7200.);
+  float t=T*.2;
+  if(uKind==3) t=T*.12;
+
+  float maxBlur=3.5, minBlur=0.;
+  vec2 n=vec2(0.); vec2 c=vec2(0.);
+  vec2 dv=uvs*0.8;
+  if(uKind!=0){
+    float e=.0012;
+    c=Drops(dv,t);
+    float cx=Drops(dv+vec2(e,0.),t).x;
+    float cy=Drops(dv+vec2(0.,e),t).x;
+    n=vec2(cx-c.x,cy-c.x)/e*.0032;
+  }
+  if(uKind==1){ maxBlur=3.0; }
+  if(uKind==2){ maxBlur=4.2; }
+  if(uKind==3){ maxBlur=2.6; }
+  if(uKind==0){ maxBlur=0.9; }
+
+  float focus=mix(maxBlur-c.y*2.8,minBlur,S(.1,.2,c.x));
+
+  float zoom = (uKind==0)?0.78:(uKind==3?0.9:0.85);
+  vec2 base=vec2(uOff, (uKind==0)?0.42:0.5);
+  vec2 iuv=base+vec2(uv.x*0.5625*0.42*1.333, uv.y*0.78)*zoom;
+  iuv=vec2(iuv.x, 1.-iuv.y);
+  vec2 sampleUv=iuv - n*vec2(.6,.9)*zoom;
+
+  vec3 col=textureLod(uTex,sampleUv,focus).rgb;
+  float lum=dot(col,vec3(.299,.587,.114));
+
+  if(uKind==0){
+    col=pow(col,vec3(.85))*1.12*vec3(1.05,1.0,.9);
+    col=mix(col,vec3(.9,.85,.7),.1);
+  } else if(uKind==1){
+    col=mix(col,vec3(lum),.7)*vec3(.95,.98,1.04)*1.3+vec3(.05,.06,.075);
+  } else if(uKind==2){
+    col=mix(col,vec3(lum),.4)*vec3(.85,.93,1.05)*1.5+vec3(.02,.03,.045);
+  } else {
+    col=mix(col,vec3(lum),.8)*vec3(.9,1.0,1.15)*1.6+vec3(.05,.08,.12);
+    float sn=0.;
+    sn+=snowLayer(uvs,T*.5,3.2,.55,.35)*.35;
+    sn+=snowLayer(uvs+7.,T*.5,6.,.8,.28)*.55;
+    sn+=snowLayer(uvs+3.,T*.5,11.,1.1,.22)*.8;
+    col+=vec3(.85,.92,1.)*sn;
+  }
+
+  if(uKind!=0){
+    float fogAmt=(uKind==1)?.22:(uKind==2?.12:.1);
+    float clear=max(S(.1,.3,c.x),c.y*.8);
+    col=mix(col,vec3(.62,.68,.76)*(.8+.2*lum),fogAmt*(1.-clear));
+
+    vec3 nn=normalize(vec3(-n*260.,1.));
+    vec3 L=normalize(vec3(-.4,.6,.7));
+    float spec=pow(max(dot(nn,normalize(L+vec3(0,0,1))),0.),60.);
+    float spec2=pow(max(dot(nn,normalize(vec3(.5,-.6,.6)+vec3(0,0,1))),0.),40.);
+    float dropMask=S(.1,.25,c.x);
+    float edge=S(0.,.55,length(n)*280.)*dropMask;
+    col*=1.-edge*.16;
+    col+=vec3(.05,.06,.07)*dropMask;
+    float spk=(uKind==2)?1.:.6;
+    col+=vec3(1.,.97,.95)*(spec*.9+spec2*.25)*dropMask*spk;
+    col+=vec3(.7,.8,.9)*c.y*.04;
+  }
+
+  if(uKind==3){
+    vec2 e2=min(q,1.-q);
+    float dEdge=min(e2.x*0.75,e2.y);
+    float f1=fbm(frag*.035+3.);
+    float f2=fbm(frag*.11+9.);
+    float mask=S(.16,.0,dEdge+(f1-.5)*.2);
+    float r=1.-abs(fbm(frag*.06)*2.-1.);
+    float r2=1.-abs(fbm(frag*.16+5.)*2.-1.);
+    float cr=pow(r,8.)*.5+pow(r2,12.)*.4;
+    float fm=clamp(mask*(.55+.6*f2),0.,1.);
+    float fr=clamp(fm+cr*mask*.5,0.,1.);
+    vec3 blurc=textureLod(uTex,iuv,5.).rgb; float bl=dot(blurc,vec3(.299,.587,.114));
+    vec3 frostCol=vec3(.78,.88,1.)*(.75+.35*f2)+cr*.35;
+    col=mix(col,mix(vec3(bl)*.8+.15,frostCol,.7),fr*(1.-S(.1,.2,c.x)*.9));
+    col+=vec3(.9,.97,1.)*pow(r2,16.)*mask*.25;
+  }
+
+  if(uKind==0){
+    vec2 sp=vec2(.24,.30);
+    float ds=length(uv-sp);
+    col+=vec3(1.,.82,.5)*(.4*exp(-ds*4.5)+.5*exp(-ds*14.)+.6*exp(-ds*45.));
+    col+=vec3(1.,.9,.7)*.25*exp(-length(uv-sp*.2)*2.2);
+    for(int i=0;i<5;i++){
+      float k=-.35-float(i)*.55;
+      vec2 gp=sp*k;
+      float r=.035+float(i)*.022;
+      float dd=length(uv-gp);
+      float disc=S(r,r*.78,dd)*.18+S(r*1.05,r*.95,dd)*S(r*.8,r,dd)*.2;
+      vec3 tint=vec3(.9+.1*sin(float(i)*2.),.75+.2*cos(float(i)*1.3),.5+.4*sin(float(i)));
+      col+=tint*disc*.7;
+    }
+    for(int l=0;l<2;l++){
+      float sc=(l==0)?5.:9.;
+      vec2 g=uv*sc+vec2(T*.02*float(l+1),T*.015);
+      vec2 id=floor(g); vec2 f=fract(g)-.5;
+      vec3 h=N13(id.x*17.3+id.y*91.7+float(l)*5.);
+      vec2 p=(h.xy-.5)*.5;
+      float rr=(.15+.18*h.z)*(l==0?1.:.7);
+      float dd=length(f-p);
+      float pulse=.5+.5*sin(T*(.3+h.x)+h.y*6.28);
+      float b=(S(rr,rr*.7,dd)*.35+S(rr*1.08,rr*.94,dd)*S(rr*.85,rr,dd)*.35)*step(.55,h.z+h.x*.3)*pulse;
+      float lit=exp(-length(uv-sp)*1.6);
+      col+=vec3(1.,.9,.7)*b*(.2+.9*lit)*.7;
+    }
+  }
+
+  float shade=.78-.12*S(.55,1.,q.y);
+  if(uKind==0) shade=.7;
+  col*=shade;
+  col*=1.-.25*S(.45,.95,length((q-.5)*vec2(1.,.8)));
+  col=pow(col,vec3(.95));
+  o=vec4(clamp(col,0.,1.),1.);
+}`;
+
+let imgP;
+function loadImg(){
+  return imgP || (imgP = new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => {
+      const c = document.createElement('canvas'); c.width = 1536; c.height = 864;
+      c.getContext('2d').drawImage(im, 0, 0, 1536, 864); res(c);
+    };
+    im.onerror = rej; im.src = '../_shared/wallpaper.jpg';
+  }));
+}
+
+const KIND = { sunny: 0, cloudy: 1, rain: 2, snow: 3 };
+const OFFS = { sunny: .62, cloudy: .35, rain: .42, snow: .3 };
+const DROPS = { sunny: [0, 0, 0], cloudy: [.7, 0, .35], rain: [1, 1, 1], snow: [.35, 0, .12] };
+let frames = 0, fpsStarted = false;
+
+window.DEMO = {
+  name: '01 玻璃窗上的雨（WebGL 折射水珠 / Heartfelt）',
+  async mount(el, kind, { w, h }) {
+    const src = await loadImg();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cv = document.createElement('canvas');
+    cv.width = w * dpr; cv.height = h * dpr; cv.style.width = w + 'px'; cv.style.height = h + 'px';
+    el.appendChild(cv);
+    const gl = cv.getContext('webgl2', { antialias: false, alpha: false });
+    const mk = (t, s) => { const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x);
+      if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(x)); return x; };
+    const pr = gl.createProgram();
+    gl.attachShader(pr, mk(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, mk(gl.FRAGMENT_SHADER, FS));
+    gl.linkProgram(pr); gl.useProgram(pr);
+    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(pr, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.MIRRORED_REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.MIRRORED_REPEAT);
+    const u = n => gl.getUniformLocation(pr, n);
+    gl.viewport(0, 0, cv.width, cv.height);
+    gl.uniform2f(u('uRes'), cv.width, cv.height);
+    gl.uniform1i(u('uKind'), KIND[kind]); gl.uniform1f(u('uOff'), OFFS[kind]);
+    gl.uniform3fv(u('uDrops'), DROPS[kind]); gl.uniform1i(u('uTex'), 0);
+    const uT = u('uTime'); const t0 = performance.now();
+    const frame = () => { gl.uniform1f(uT, (performance.now() - t0) / 1000 + 20); gl.drawArrays(gl.TRIANGLES, 0, 3); frames++; requestAnimationFrame(frame); };
+    requestAnimationFrame(frame);
+    if (!fpsStarted) { fpsStarted = true; setTimeout(() => { frames = 0; const s = performance.now();
+      setTimeout(() => console.log('FPS ' + (frames / 4 / ((performance.now() - s) / 1000)).toFixed(1) + ' (per panel)'), 3000); }, 1500); }
+  }
+};
+</script>
+<script src="../_shared/frame.js"></script>
+</body></html>

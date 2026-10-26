@@ -1,0 +1,3068 @@
+/* global desk, mountClock */
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+let config = {};
+// 300ms 内多次调用合并成一次保存；键要累积，否则后一次调用会把前一次要存的键丢掉
+let saveTimer = null;
+const pendingKeys = new Set();
+function saveSoon(keys) {
+  keys.forEach(k => pendingKeys.add(k));
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    const patch = {};
+    pendingKeys.forEach(k => patch[k] = config[k]);
+    pendingKeys.clear();
+    desk.setConfig(patch);
+  }, 300);
+}
+
+/* ===================== 模块注册表 =====================
+ * def：默认位置尺寸，单位是屏幕百分比（换分辨率不乱）
+ * min：最小像素尺寸 */
+const MODULES = {
+  clock:   { name: '翻页时钟', emoji: '🕐', def: { x: 25, y: 6, w: 50, h: 34 }, min: [320, 140], mount: b => mountClock(b) },
+  desktop: { name: '桌面图标', emoji: '🧩', def: { x: 18, y: 60, w: 64, h: 34 }, min: [300, 200], mount: b => mountDesktop(b) },
+  weather: { name: '天气',     emoji: '⛅', def: { x: 1.5, y: 3, w: 24, h: 40 }, min: [300, 260], mount: b => mountWeather(b) },
+  stocks:  { name: '股票',     emoji: '📈', def: { x: 76.5, y: 3, w: 22, h: 40 }, min: [300, 320], mount: b => mountStocks(b) },
+  news:    { name: '新闻',     emoji: '📰', def: { x: 80.5, y: 43, w: 18, h: 50 }, min: [260, 220], mount: b => mountNews(b) },
+  econ:    { name: '经济指标', emoji: '💹', def: { x: 1.5, y: 46, w: 15.5, h: 48 }, min: [240, 200], mount: b => mountEcon(b) },
+  sports:  { name: '赛事',     emoji: '🏆', def: { x: 58, y: 43, w: 20, h: 50 }, min: [280, 260], mount: b => mountSports(b) },
+  wallpaper: { name: '壁纸',   emoji: '🖼️', def: { x: 83, y: 60, w: 15.5, h: 34 }, min: [240, 200], mount: b => mountWallpaper(b) },
+  tags:    { name: '标签',     emoji: '🏷️', def: { x: 18, y: 41, w: 18, h: 18 }, min: [220, 160], mount: b => mountTags(b) },
+};
+const DEFAULT_LAYOUT = () => Object.fromEntries(Object.entries(MODULES).map(([k, m]) => [k, { ...m.def }]));
+
+/* ===================== 渲染模块 ===================== */
+const deskEl = $('#desk');
+const cleanups = {};
+
+function drawAll() {
+  Object.values(cleanups).forEach(f => f && f());
+  deskEl.innerHTML = '';
+  for (const [k, p] of Object.entries(config.layout)) {
+    if (!MODULES[k]) continue;
+    const el = document.createElement('div');
+    el.className = `mod ${k}`;
+    el.dataset.k = k;
+    el.innerHTML = `<div class="body"></div>
+      <div class="rm" title="从桌面移除">✕</div><div class="size"></div>
+      ${['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'].map(d => `<div class="h h-${d}" data-d="${d}"></div>`).join('')}`;
+    place(el, p);
+    deskEl.appendChild(el);
+    cleanups[k] = MODULES[k].mount($('.body', el));
+  }
+  requestAnimationFrame(adaptText);
+}
+const place = (el, p) => Object.assign(el.style, { left: p.x + '%', top: p.y + '%', width: p.w + '%', height: p.h + '%' });
+
+/* ===================== 图标模块 ===================== */
+let desktopItems = null;
+const iconUrls = new Map();
+const iconViews = {};   // kind -> 重绘函数
+
+async function refreshDesktop() {
+  desktopItems = await desk.listDesktop();
+  const alive = new Set(desktopItems.map(i => i.path));
+  [...sel].forEach(p => alive.has(p) || sel.delete(p));   // 被删 / 改名的文件不再算选中
+  Object.values(iconViews).forEach(f => f());
+}
+
+/* ===================== 选中 =====================
+ * Ctrl+单击 加选/减选，Shift+单击 连选，面板空白处拖动框选（按住 Ctrl 是追加），
+ * Ctrl+A 全选当前面，Esc 取消，Delete 删到回收站，Enter 打开。不带修饰键单击仍然是直接打开。
+ * 同一时间只在一个面（应用 / 桌面文件）里选 */
+const sel = new Set();
+let selKind = null, selAnchor = null;
+const isSel = (kind, p) => selKind === kind && sel.has(p);
+function selPaint() {
+  document.querySelectorAll('.face .icon').forEach(el => el.classList.toggle('sel', isSel(el.closest('.face').dataset.k, el.dataset.path)));
+}
+function selSet(kind, paths, anchor = selAnchor) {
+  sel.clear(); paths.forEach(p => sel.add(p));
+  selKind = kind; selAnchor = anchor;
+  selPaint();
+}
+function selClear() { if (!sel.size) return; sel.clear(); selAnchor = null; selPaint(); }
+const selItems = () => (desktopItems || []).filter(i => isSel(i.kind, i.path));
+
+// 关键规则：已有图标的顺序永远不变；新出现的追加到末尾；删掉的直接去掉，不影响其他图标的位置
+function ordered(kind) {
+  const items = (desktopItems || []).filter(i => i.kind === kind);
+  const byPath = new Map(items.map(i => [i.path, i]));
+  const old = (config.order && config.order[kind]) || [];
+  const kept = old.filter(p => byPath.has(p));
+  const fresh = items.filter(i => !old.includes(i.path))
+    .sort((a, b) => (b.isDir - a.isDir) || a.name.localeCompare(b.name, 'zh-CN'))
+    .map(i => i.path);
+  const next = [...kept, ...fresh];
+  if (next.join('|') !== old.join('|')) {
+    config.order = { ...(config.order || {}), [kind]: next };
+    saveSoon(['order']);
+  }
+  return next.map(p => byPath.get(p));
+}
+
+// 图标按格子分页显示（像手机桌面），不要滚动条：滚轮 / 点圆点翻页，拖图标到左右边缘自动翻页
+const CELL_W = 92, CELL_H = 104;
+
+function mountIcons(body, kind) {
+  body.innerHTML = `<div class="pager"><div class="track"></div></div><div class="dots"></div>`;
+  const pager = $('.pager', body), track = $('.track', body), dots = $('.dots', body);
+  let page = 0, pages = 1, per = 1, cols = 1, flipTimer = null;
+
+  const iconEl = it => {
+    const el = document.createElement('div');
+    el.className = 'icon';
+    el.title = it.name;
+    el.dataset.path = it.path;
+    el._it = it;
+    if (isSel(kind, it.path)) el.classList.add('sel');
+    const url = iconUrls.get(it.path);
+    el.innerHTML = `${url ? `<img src="${url}" draggable="false">` : '<div class="ph"></div>'}<div class="name">${esc(it.name)}</div>`;
+    if (!url) desk.icon(it.path).then(u => {
+      if (!u) return;
+      iconUrls.set(it.path, u);
+      const ph = $('.ph', el);
+      if (ph) ph.outerHTML = `<img src="${u}" draggable="false">`;
+    });
+    return el;
+  };
+
+  const go = p => {
+    page = Math.max(0, Math.min(pages - 1, p));
+    track.style.transform = `translateX(${-page * 100}%)`;
+    dots.querySelectorAll('i').forEach((d, i) => d.classList.toggle('on', i === page));
+  };
+
+  const draw = () => {
+    if (!desktopItems) return;
+    if (lift) { redrawLater = true; return; }      // 正拿着图标时不重建，松手后补一次
+    const list = ordered(kind);
+    const W = pager.clientWidth, H = pager.clientHeight;
+    cols = Math.max(1, Math.floor(W / CELL_W)); const rows = Math.max(1, Math.floor(H / CELL_H));
+    per = cols * rows;
+    pages = Math.max(1, Math.ceil(list.length / per));
+    track.innerHTML = '';
+    if (!list.length) track.innerHTML = `<div class="empty">${kind === 'apps' ? '桌面上没有软件快捷方式' : '桌面上没有文件或文件夹'}</div>`;
+    for (let p = 0; p < pages && list.length; p++) {
+      const pg = document.createElement('div');
+      pg.className = 'page';
+      pg.style.gridTemplateColumns = `repeat(${cols}, ${CELL_W}px)`;
+      pg.style.gridAutoRows = `${CELL_H}px`;
+      list.slice(p * per, (p + 1) * per).forEach(it => pg.appendChild(iconEl(it)));
+      track.appendChild(pg);
+    }
+    dots.innerHTML = pages > 1 ? Array.from({ length: pages }, (_, i) => `<i data-p="${i}"></i>`).join('') : '';
+    track.style.transition = 'none';
+    go(page);
+    requestAnimationFrame(() => track.style.transition = '');
+  };
+
+  // 单击直接打开；Ctrl / Shift 单击是选中
+  track.addEventListener('click', e => {
+    const ic = e.target.closest('.icon');
+    if (!ic || e.target.closest('.rename') || swallow) return;
+    const p = ic.dataset.path;
+    if (e.ctrlKey) {
+      const next = new Set(selKind === kind ? sel : []);
+      next.has(p) ? next.delete(p) : next.add(p);
+      return selSet(kind, next, p);
+    }
+    if (e.shiftKey) {
+      const list = ordered(kind).map(i => i.path);
+      const a = selKind === kind && selAnchor ? list.indexOf(selAnchor) : -1, b = list.indexOf(p);
+      if (a < 0) return selSet(kind, [p], p);
+      return selSet(kind, list.slice(Math.min(a, b), Math.max(a, b) + 1));
+    }
+    selClear();
+    launchIcon(ic);
+  });
+  // 右键弹自绘菜单；按住 Shift 右键直接弹系统原生菜单
+  track.addEventListener('contextmenu', e => {
+    const ic = e.target.closest('.icon');
+    if (!ic || e.target.closest('.rename')) return;
+    e.preventDefault();
+    // 右键没选中的图标 = 改为只选它（跟资源管理器一样）；右键已选中的 = 对整批操作
+    if (!isSel(kind, ic.dataset.path)) selSet(kind, [ic.dataset.path], ic.dataset.path);
+    if (e.shiftKey) desk.menu(ic.dataset.path);
+    else openIconMenu(e.clientX, e.clientY, ic);
+  });
+
+  // 桌面文件面的空白处右键：新建文件夹 / 常用文件；建好后翻到它所在页、选中并直接进入改名
+  const createHere = async type => {
+    const r = await desk.create(type);
+    if (r.error) return toast(r.error, true);
+    await refreshDesktop();
+    selSet(kind, [r.path], r.path);
+    const ic = [...track.querySelectorAll('.icon')].find(el => el.dataset.path === r.path);
+    if (!ic) return;
+    go([...track.children].indexOf(ic.closest('.page')));
+    setTimeout(() => ic.isConnected && startRename(ic), 260);   // 等翻页动画结束再进改名
+  };
+  if (kind === 'files') body.addEventListener('contextmenu', e => {
+    if (e.target.closest('.icon,.dots i,.rename') || document.body.classList.contains('edit')) return;
+    e.preventDefault();
+    selClear();
+    openListMenu(e.clientX, e.clientY, body, NEW_MENU.map(m => m === '-' ? m : { label: m[1], icon: m[2], run: () => createHere(m[0]) }));
+  });
+
+  // 空白处拖框选
+  body.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || e.target.closest('.icon,.dots i') || document.body.classList.contains('edit')) return;
+    const base = e.ctrlKey && selKind === kind ? new Set(sel) : new Set();
+    const sx = e.clientX, sy = e.clientY;
+    let box = null;
+    body.setPointerCapture(e.pointerId);
+    const move = ev => {
+      if (!box) {
+        if (Math.hypot(ev.clientX - sx, ev.clientY - sy) < 4) return;
+        box = document.createElement('div'); box.className = 'marquee'; document.body.appendChild(box);
+      }
+      const L = Math.min(sx, ev.clientX), T = Math.min(sy, ev.clientY), R = Math.max(sx, ev.clientX), B = Math.max(sy, ev.clientY);
+      Object.assign(box.style, { left: L + 'px', top: T + 'px', width: R - L + 'px', height: B - T + 'px' });
+      const pr = pager.getBoundingClientRect(), next = new Set(base);
+      track.querySelectorAll('.icon').forEach(el => {
+        const r = el.getBoundingClientRect();
+        if (r.right < pr.left || r.left > pr.right) return;          // 别的页上的不算
+        if (r.left < R && r.right > L && r.top < B && r.bottom > T) next.add(el.dataset.path);
+      });
+      selSet(kind, next);
+    };
+    const up = () => {
+      body.removeEventListener('pointermove', move); body.removeEventListener('pointerup', up); body.removeEventListener('pointercancel', up);
+      if (box) box.remove(); else if (!e.ctrlKey) selClear();      // 点空白 = 取消选择
+    };
+    body.addEventListener('pointermove', move); body.addEventListener('pointerup', up); body.addEventListener('pointercancel', up);
+  });
+
+  // 翻页
+  let wheelLock = 0;
+  pager.addEventListener('wheel', e => {
+    if (pages < 2 || Date.now() < wheelLock) return;
+    const d = Math.abs(e.deltaY) > Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+    if (Math.abs(d) < 8) return;
+    wheelLock = Date.now() + 450;
+    go(page + (d > 0 ? 1 : -1));
+  }, { passive: true });
+  dots.addEventListener('click', e => { if (e.target.dataset.p) go(+e.target.dataset.p); });
+
+  /* 长按拿起排序（像手机桌面）：按住 400ms 不动 → 图标浮起跟着鼠标走，经过的位置其它图标实时让位，
+   * 拖到左右边缘停一下翻页，松手落位并保存。按住期间移动超过 6px 视为没长按，松手照常是单击打开 */
+  const HOLD = 400;
+  let hold = null, lift = null, swallow = false, redrawLater = false;
+  const cancelHold = () => { if (hold) { clearTimeout(hold.t); hold = null; } };
+
+  track.addEventListener('pointerdown', e => {
+    const ic = e.target.closest('.icon');
+    if (!ic || e.button !== 0 || e.ctrlKey || e.shiftKey || e.target.closest('.rename') || lift) return;
+    cancelHold();
+    hold = { ic, id: e.pointerId, x: e.clientX, y: e.clientY, t: setTimeout(() => { const h = hold; hold = null; startLift(h, e); }, HOLD) };
+  });
+
+  const startLift = (h, e0) => {
+    const { ic } = h;
+    if (!ic.isConnected || !config.order || !config.order[kind]) return;
+    closeMenu();
+    const r = ic.getBoundingClientRect();
+    const ghost = ic.cloneNode(true);
+    ghost.classList.remove('sel', 'launch', 'ctx-on');
+    ghost.classList.add('ghost');
+    Object.assign(ghost.style, { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' });
+    document.body.appendChild(ghost);
+    ic.classList.add('lifted');
+    body.classList.add('arranging');
+    lift = { ic, path: ic.dataset.path, ghost, dx: h.x - r.left, dy: h.y - r.top, order: [...config.order[kind]], x: h.x, y: h.y };
+    try { track.setPointerCapture(h.id); } catch {}
+    addEventListener('pointerup', drop, true);
+    addEventListener('pointercancel', drop, true);
+  };
+
+  // 鼠标位置 → 在整体顺序里的下标。按当前页的网格几何算（页内图标居中排布），不靠命中测试，图标缝隙里也稳定
+  const slotAt = (x, y) => {
+    const pr = pager.getBoundingClientRect();
+    if (x < pr.left || x > pr.right || y < pr.top || y > pr.bottom) return -1;
+    const n = Math.min(per, lift.order.length - page * per);
+    if (n <= 0) return lift.order.length - 1;      // 拖到了最后面的空页（不会出现，兜底）
+    const usedRows = Math.ceil(n / cols);
+    const gx = pr.left + (pr.width - cols * CELL_W) / 2, gy = pr.top + (pr.height - usedRows * CELL_H) / 2;
+    const c = clamp(Math.floor((x - gx) / CELL_W), 0, cols - 1), rw = clamp(Math.floor((y - gy) / CELL_H), 0, usedRows - 1);
+    return page * per + Math.min(rw * cols + c, n - 1);
+  };
+
+  // 改顺序后把图标按新顺序重新塞进各页，再用 FLIP 让它们从旧位置滑到新位置
+  const moveTo = idx => {
+    const o = lift.order, from = o.indexOf(lift.path);
+    if (idx < 0 || idx === from) return;
+    const all = [...track.querySelectorAll('.icon')];
+    const before = new Map(all.map(el => [el, el.getBoundingClientRect()]));
+    o.splice(from, 1); o.splice(idx, 0, lift.path);
+    const byPath = new Map(all.map(el => [el.dataset.path, el]));
+    [...track.querySelectorAll('.page')].forEach((pg, p) => o.slice(p * per, (p + 1) * per).forEach(k => byPath.has(k) && pg.appendChild(byPath.get(k))));
+    all.forEach(el => { el.style.transition = 'none'; el.style.transform = ''; });
+    const pw = pager.clientWidth;
+    all.forEach(el => {
+      const a = before.get(el), b = el.getBoundingClientRect();
+      const dx = a.left - b.left, dy = a.top - b.top;
+      if ((dx || dy) && Math.abs(dx) < pw * 0.8) el.style.transform = `translate(${dx}px,${dy}px)`;   // 跨页的直接出现，不横穿整个面板
+    });
+    void track.offsetWidth;
+    all.forEach(el => { el.style.transition = ''; el.style.transform = ''; });
+  };
+
+  const onMove = e => {
+    if (hold && Math.hypot(e.clientX - hold.x, e.clientY - hold.y) > 6) cancelHold();
+    if (!lift) return;
+    lift.x = e.clientX; lift.y = e.clientY;
+    lift.ghost.style.left = e.clientX - lift.dx + 'px';
+    lift.ghost.style.top = e.clientY - lift.dy + 'px';
+    const r = pager.getBoundingClientRect();
+    const edge = e.clientY < r.top || e.clientY > r.bottom ? 0 : e.clientX < r.left + 36 ? -1 : e.clientX > r.right - 36 ? 1 : 0;
+    if (edge && !flipTimer) flipTimer = setTimeout(() => {
+      flipTimer = null;
+      if (!lift) return;
+      const before = page;
+      go(page + edge);
+      if (page !== before) setTimeout(() => lift && moveTo(slotAt(lift.x, lift.y)), 430);   // 翻过去后按新页重新落位
+    }, 550);
+    if (!edge) { clearTimeout(flipTimer); flipTimer = null; }
+    if (!edge) moveTo(slotAt(e.clientX, e.clientY));
+  };
+  addEventListener('pointermove', onMove);
+
+  const drop = () => {
+    removeEventListener('pointerup', drop, true);
+    removeEventListener('pointercancel', drop, true);
+    clearTimeout(flipTimer); flipTimer = null;
+    if (!lift) return;
+    const { ic, ghost, order } = lift;
+    lift = null;
+    // 这一下松手会紧跟一个 click，别让它把图标打开
+    swallow = true; setTimeout(() => { swallow = false; });
+    config.order = { ...config.order, [kind]: order };
+    desk.setConfig({ order: config.order });
+    // 副本飞回空位再消失
+    const r = ic.getBoundingClientRect();
+    ghost.classList.add('drop');
+    Object.assign(ghost.style, { left: r.left + 'px', top: r.top + 'px' });
+    setTimeout(() => {
+      ghost.remove(); ic.classList.remove('lifted');
+      body.classList.remove('arranging');
+      if (redrawLater) { redrawLater = false; draw(); }
+    }, 230);
+  };
+  addEventListener('pointerup', cancelHold);
+  addEventListener('blur', () => { cancelHold(); drop(); });
+
+  // 模块尺寸变了，重新算每页能放几个
+  let lastSize = '';
+  const ro = new ResizeObserver(() => {
+    const s = `${pager.clientWidth}x${pager.clientHeight}`;
+    if (s !== lastSize) { lastSize = s; draw(); }
+  });
+  ro.observe(pager);
+
+  iconViews[kind] = draw;
+  draw();
+  return () => { ro.disconnect(); delete iconViews[kind]; removeEventListener('pointermove', onMove); removeEventListener('pointerup', cancelHold); cancelHold(); drop(); };
+}
+
+function launchIcon(ic) {
+  ic.classList.remove('launch'); void ic.offsetWidth; ic.classList.add('launch');
+  desk.open(ic.dataset.path);
+}
+
+/* ===================== 自绘右键菜单（替代系统菜单，风格跟面板一致） =====================
+ * 加菜单项：在 iconMenuItems 里加一条 { label, icon, run }，图标在 MENU_ICONS 里加一个 svg */
+const svg = d => `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+// 彩色文件徽标：圆角底色 + 白色字母（「新建」菜单里区分文件类型用）
+const badge = (color, ch) => `<svg viewBox="0 0 16 16" stroke="none"><rect x="2" y="1.5" width="12" height="13" rx="2.4" fill="${color}"/><text x="8" y="11.6" text-anchor="middle" font-size="8.5" font-weight="700" font-family="Segoe UI,Arial,sans-serif" fill="#fff">${ch}</text></svg>`;
+const MENU_ICONS = {
+  open:   svg('<path d="M9 2.5h4.5V7M13.5 2.5 7.5 8.5M12 9.5v3a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h3"/>'),
+  shield: svg('<path d="M8 1.8 13 3.6v4c0 3-2.2 5.3-5 6.6-2.8-1.3-5-3.6-5-6.6v-4z"/><path d="m5.8 8 1.6 1.6L10.4 6.5"/>'),
+  folder: svg('<path d="M1.8 4.2a1 1 0 0 1 1-1h3.4l1.5 1.6h5.5a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H2.8a1 1 0 0 1-1-1z"/>'),
+  newFolder: `<svg viewBox="0 0 16 16" stroke="none"><path d="M1.5 4a1.2 1.2 0 0 1 1.2-1.2h3.3l1.5 1.6h5.8A1.2 1.2 0 0 1 14.5 5.6v6.7a1.2 1.2 0 0 1-1.2 1.2H2.7a1.2 1.2 0 0 1-1.2-1.2z" fill="#f4c542"/><path d="M1.5 6.6h13v5.7a1.2 1.2 0 0 1-1.2 1.2H2.7a1.2 1.2 0 0 1-1.2-1.2z" fill="#ffd866"/></svg>`,
+  fTxt:  badge('#8a94a6', 'T'), fMd: badge('#6b7cff', 'M'), fCsv: badge('#2fa66a', 'C'),
+  fDocx: badge('#2b6fd6', 'W'), fXlsx: badge('#1f8f4e', 'X'), fPptx: badge('#e0622d', 'P'),
+  uninstall: svg('<path d="M3.5 2.5h6l3 3v8a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z"/><path d="M5.6 8.4h4.8"/>'),
+  file:   svg('<path d="M3.5 2h6l3 3v8.5a.5.5 0 0 1-.5.5h-8.5a.5.5 0 0 1-.5-.5v-11a.5.5 0 0 1 .5-.5z"/><path d="M9.5 2v3h3"/>'),
+  copy:   svg('<rect x="5.2" y="5.2" width="8.3" height="8.3" rx="1.4"/><path d="M10.8 5.2V3.5a1 1 0 0 0-1-1H3.5a1 1 0 0 0-1 1v6.3a1 1 0 0 0 1 1h1.7"/>'),
+  link:   svg('<path d="M6.8 9.2a2.6 2.6 0 0 0 3.7 0l2.2-2.2a2.6 2.6 0 0 0-3.7-3.7l-.8.8M9.2 6.8a2.6 2.6 0 0 0-3.7 0L3.3 9a2.6 2.6 0 0 0 3.7 3.7l.8-.8"/>'),
+  zip:    svg('<path d="M3.5 2.5h6l3 3v8a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z"/><path d="M7 2.5v1.2M7 5v1.2M7 7.5v1.2"/><rect x="5.8" y="9.6" width="2.4" height="2.4" rx=".5"/>'),
+  unzip:  svg('<path d="M3.5 2.5h6l3 3v8a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z"/><path d="M8 6.5v5M5.8 9.4 8 11.6l2.2-2.2"/>'),
+  clear:  svg('<rect x="2.5" y="2.5" width="11" height="11" rx="2" stroke-dasharray="2 2"/><path d="m6 6 4 4M10 6l-4 4"/>'),
+  rename: svg('<path d="M10.6 2.6a1.6 1.6 0 0 1 2.3 2.3L5.6 12.2l-3 .7.7-3z"/><path d="M9.4 3.8l2.3 2.3"/>'),
+  trash:  svg('<path d="M2.5 4.2h11M6.2 4.2V2.8a.8.8 0 0 1 .8-.8h2a.8.8 0 0 1 .8.8v1.4M3.8 4.2l.6 8.6a1 1 0 0 0 1 .9h5.2a1 1 0 0 0 1-.9l.6-8.6M6.6 7v4M9.4 7v4"/>'),
+  info:   svg('<circle cx="8" cy="8" r="6"/><path d="M8 7.2v4M8 4.9v.1"/>'),
+  more:   svg('<circle cx="3.6" cy="8" r=".6" fill="currentColor"/><circle cx="8" cy="8" r=".6" fill="currentColor"/><circle cx="12.4" cy="8" r=".6" fill="currentColor"/>'),
+};
+
+// 空白处右键的「新建」菜单：[类型, 文字, 图标]，类型对应 main.js 的 NEW_TYPES
+const NEW_MENU = [
+  ['folder', '新建文件夹', 'newFolder'], '-',
+  ['txt', '文本文档 (.txt)', 'fTxt'], ['md', 'Markdown 文档 (.md)', 'fMd'], ['csv', 'CSV 文件 (.csv)', 'fCsv'], '-',
+  ['docx', 'Word 文档 (.docx)', 'fDocx'], ['xlsx', 'Excel 工作表 (.xlsx)', 'fXlsx'], ['pptx', 'PowerPoint 演示文稿 (.pptx)', 'fPptx'],
+];
+const RUNNABLE = /\.(lnk|exe|bat|cmd|msc|appref-ms)$/i;
+const ARCHIVE = /\.(zip|7z|rar|tar|tgz|tbz2?|txz|tzst|cab|iso|tar\.(gz|bz2|xz|zst))$/i;   // 跟 main.js 的 ARCHIVE_RE 保持一致
+
+// 压缩 / 解压可能要好几秒，先提示再等结果；做完把新文件选中，一眼能找到
+async function zipItems(paths) {
+  toast('正在压缩…');
+  const r = await desk.zip(paths);
+  if (r.error) return toast(r.error, true);
+  toast('已压缩为 ' + r.path.split('\\').pop());
+  selSet('files', [r.path], r.path);
+}
+async function unzipItem(p, here) {
+  toast('正在解压…');
+  const r = await desk.unzip(p, here);
+  if (r.error) return toast(r.error, true);
+  toast(here ? '已解压到桌面' : '已解压到「' + r.path.split('\\').pop() + '」');
+  if (!here) selSet('files', [r.path], r.path);
+}
+// 找卸载程序要查一遍注册表，要一两秒：先提示再等结果
+async function uninstallApp(p) {
+  toast('正在查找卸载程序…');
+  const r = await desk.uninstall(p);
+  if (r.error) return toast(r.error, true);
+  toast(r.fallback ? '没找到专属卸载程序，已打开「已安装的应用」' : `已打开「${r.name}」的卸载程序`);
+}
+async function trashItems(paths) {
+  paths = paths.filter(p => !p.startsWith('::'));   // 此电脑 / 回收站删不了，混在多选里就跳过
+  if (!paths.length) return;
+  const rs = await Promise.all(paths.map(p => desk.trash(p)));
+  const bad = rs.filter(r => r.error);
+  if (!bad.length) return toast(paths.length > 1 ? `${paths.length} 项已移到回收站` : '已移到回收站');
+  toast((paths.length > 1 ? `${bad.length} 项没删掉：` : '') + bad[0].error, true);
+}
+
+// 多选时的菜单：只放能批量做的事
+function multiMenuItems(items) {
+  const ps = items.map(i => i.path);
+  if (items.some(i => i.virtual)) return [   // 混了此电脑 / 回收站：只能批量打开
+    { label: `打开这 ${ps.length} 项`, icon: 'open', bold: true, run: () => ps.forEach(p => desk.open(p)) },
+    '-',
+    { label: '取消选择', icon: 'clear', hint: 'Esc', run: selClear },
+  ];
+  return [
+    { label: `打开这 ${ps.length} 项`, icon: 'open', bold: true, run: () => ps.forEach(p => desk.open(p)) },
+    items.every(i => i.kind === 'files') && { label: '压缩为 ZIP', icon: 'zip', run: () => zipItems(ps) },
+    '-',
+    { label: '复制', icon: 'copy', run: () => { desk.copyFile(ps); toast('已复制，可在资源管理器里粘贴'); } },
+    { label: '复制路径', icon: 'link', run: () => { desk.copyPath(ps); toast(`${ps.length} 个路径已复制`); } },
+    { label: '删除', icon: 'trash', danger: true, run: () => trashItems(ps) },
+    '-',
+    { label: '取消选择', icon: 'clear', hint: 'Esc', run: selClear },
+  ].filter(Boolean);
+}
+
+const RECYCLE_BIN = '::{645FF040-5081-101B-9F08-00AA002F954E}';
+function iconMenuItems(ic) {
+  const it = ic._it, p = it.path, isLnk = /\.lnk$/i.test(p);
+  // 此电脑 / 回收站：不是文件，复制、改名、删除都没意义；原生菜单里有「清空回收站」「管理」等
+  if (it.virtual) return [
+    { label: '打开', icon: 'open', bold: true, run: () => launchIcon(ic) },
+    p === RECYCLE_BIN && { label: '清空回收站', icon: 'trash', danger: true, run: () => desk.emptyBin().then(ok => ok && toast('回收站已清空')) },
+    '-',
+    { label: '属性', icon: 'info', run: () => desk.props(p) },
+    { label: '更多选项', icon: 'more', hint: 'Shift+右键', run: () => desk.menu(p) },
+  ].filter(Boolean);
+  const isArc = !it.isDir && ARCHIVE.test(p), arcName = p.split('\\').pop().replace(ARCHIVE, '');
+  return [
+    { label: '打开', icon: 'open', bold: true, run: () => launchIcon(ic) },
+    it.kind === 'apps' && RUNNABLE.test(p) && { label: '以管理员身份运行', icon: 'shield', run: () => desk.runas(p) },
+    { label: isLnk ? '打开文件所在的位置' : '在资源管理器中显示', icon: 'folder', run: () => desk.reveal(p) },
+    it.kind === 'apps' && RUNNABLE.test(p) && { label: '卸载', icon: 'uninstall', danger: true, run: () => uninstallApp(p) },
+    it.kind === 'files' && '-',
+    isArc && { label: `解压到「${arcName}」`, icon: 'unzip', run: () => unzipItem(p, false) },
+    isArc && { label: '解压到当前位置', icon: 'unzip', run: () => unzipItem(p, true) },
+    it.kind === 'files' && { label: '压缩为 ZIP', icon: 'zip', run: () => zipItems([p]) },
+    '-',
+    { label: '复制', icon: 'copy', run: () => { desk.copyFile(p); toast('已复制，可在资源管理器里粘贴'); } },
+    { label: '复制路径', icon: 'link', run: () => { desk.copyPath(p); toast('路径已复制'); } },
+    { label: '重命名', icon: 'rename', run: () => startRename(ic) },
+    { label: '删除', icon: 'trash', danger: true, run: () => trashItems([p]) },
+    '-',
+    { label: '属性', icon: 'info', run: () => desk.props(p) },
+    { label: '更多选项', icon: 'more', hint: 'Shift+右键', run: () => desk.menu(p) },
+  ].filter(Boolean);
+}
+
+const ctxEl = document.createElement('div');
+ctxEl.id = 'ctx';
+document.body.appendChild(ctxEl);
+let ctxItems = [], ctxHot = -1, ctxOwner = null;
+
+function openIconMenu(x, y, ic) {
+  closeMenu();
+  ctxOwner = ic; ic.classList.add('ctx-on');
+  const many = selItems();
+  const multi = many.length > 1 && sel.has(ic._it.path);
+  const all = multi ? multiMenuItems(many) : iconMenuItems(ic);
+  const url = iconUrls.get(ic._it.path);
+  const title = esc(ic._it.name) + (multi ? ` 等 ${many.length} 项` : '');
+  let n = 0;
+  ctxEl.innerHTML = `<div class="hd">${url ? `<img src="${url}">` : ''}<span>${title}</span></div>` +
+    all.map(m => m === '-' ? '<div class="sep"></div>'
+      : `<div class="it${m.bold ? ' bold' : ''}${m.danger ? ' danger' : ''}" data-i="${n++}">${MENU_ICONS[m.icon] || ''}<span>${m.label}</span>${m.hint ? `<small>${m.hint}</small>` : ''}</div>`).join('');
+  ctxItems = all.filter(m => m !== '-');
+  placeCtx(x, y);
+}
+
+// 模块里用的右键菜单：owner = 被右键的元素（菜单开着时挂 .ctx-on），items 同 iconMenuItems 的条目
+function openListMenu(x, y, owner, items) {
+  closeMenu();
+  ctxOwner = owner; owner.classList.add('ctx-on');
+  let n = 0;
+  ctxEl.innerHTML = items.map(m => m === '-' ? '<div class="sep"></div>'
+    : `<div class="it${m.bold ? ' bold' : ''}${m.danger ? ' danger' : ''}" data-i="${n++}">${MENU_ICONS[m.icon] || ''}<span>${m.label}</span></div>`).join('');
+  ctxItems = items.filter(m => m !== '-');
+  placeCtx(x, y);
+}
+
+function placeCtx(x, y) {
+  ctxHot = -1;
+  // 窗口铺满整屏、任务栏那条也算在 innerHeight 里，所以可放区域要按工作区（扣掉任务栏）算
+  const sx = screenX || 0, sy = screenY || 0, M = 8;
+  const L = Math.max(0, (screen.availLeft ?? 0) - sx) + M, T = Math.max(0, (screen.availTop ?? 0) - sy) + M;
+  const R = Math.min(innerWidth, (screen.availLeft ?? 0) + screen.availWidth - sx) - M;
+  const B = Math.min(innerHeight, (screen.availTop ?? 0) + screen.availHeight - sy) - M;
+  // 先量尺寸：下面放不下就往上翻，右边放不下就往左翻；两边都放不下就贴着工作区边缘
+  ctxEl.classList.remove('show');
+  ctxEl.style.maxHeight = ''; ctxEl.style.overflowY = '';
+  ctxEl.style.left = '-9999px'; ctxEl.style.top = '0';
+  if (ctxEl.offsetHeight > B - T) { ctxEl.style.maxHeight = (B - T) + 'px'; ctxEl.style.overflowY = 'auto'; }   // 比整个工作区还高：限高滚动
+  const w = ctxEl.offsetWidth, h = ctxEl.offsetHeight;
+  const fx = x + w > R && x - w >= L, fy = y + h > B && y - h >= T;
+  ctxEl.style.left = clamp(fx ? x - w : x, L, Math.max(L, R - w)) + 'px';
+  ctxEl.style.top = clamp(fy ? y - h : y, T, Math.max(T, B - h)) + 'px';
+  ctxEl.style.transformOrigin = `${fx ? 'right' : 'left'} ${fy ? 'bottom' : 'top'}`;
+  void ctxEl.offsetWidth;
+  ctxEl.classList.add('show');
+}
+
+function closeMenu() {
+  if (!ctxOwner) return;
+  ctxEl.classList.remove('show');
+  ctxOwner.classList.remove('ctx-on');
+  ctxOwner = null; ctxItems = [];
+}
+
+function setHot(i) {
+  ctxHot = i;
+  ctxEl.querySelectorAll('.it').forEach(el => el.classList.toggle('hot', +el.dataset.i === i));
+}
+function runHot(i) {
+  const m = ctxItems[i];
+  closeMenu();
+  if (m) m.run();
+}
+
+ctxEl.addEventListener('pointermove', e => { const it = e.target.closest('.it'); setHot(it ? +it.dataset.i : -1); });
+ctxEl.addEventListener('pointerleave', () => setHot(-1));
+ctxEl.addEventListener('click', e => { const it = e.target.closest('.it'); if (it) runHot(+it.dataset.i); });
+ctxEl.addEventListener('contextmenu', e => e.preventDefault());
+// 菜单开着时点别处：只关菜单，这一下左键不再触发图标打开
+let swallowClick = false;
+addEventListener('pointerdown', e => {
+  if (!ctxOwner || ctxEl.contains(e.target)) return;
+  closeMenu();
+  if (e.button === 0) swallowClick = true;
+}, true);
+addEventListener('click', e => { if (swallowClick) { swallowClick = false; e.stopPropagation(); e.preventDefault(); } }, true);
+addEventListener('pointerup', () => setTimeout(() => { swallowClick = false; }), true);
+addEventListener('keydown', e => {
+  if (!ctxOwner) return;
+  const n = ctxItems.length;
+  if (e.key === 'Escape') closeMenu();
+  else if (e.key === 'ArrowDown') setHot((ctxHot + 1) % n);
+  else if (e.key === 'ArrowUp') setHot((ctxHot - 1 + n) % n);
+  else if (e.key === 'Enter' && ctxHot >= 0) runHot(ctxHot);
+  else return;
+  e.preventDefault(); e.stopImmediatePropagation();
+}, true);
+addEventListener('blur', closeMenu);
+
+// 选中相关的键盘操作（菜单开着、正在改名、编辑态时不管）
+addEventListener('keydown', e => {
+  if (ctxOwner || e.target.closest?.('.rename') || document.body.classList.contains('edit')) return;
+  if (e.ctrlKey && e.key.toLowerCase() === 'a') {
+    const face = document.querySelector('.face.front');
+    if (!face) return;
+    e.preventDefault();
+    selSet(face.dataset.k, ordered(face.dataset.k).map(i => i.path));
+  } else if (e.key === 'Escape') selClear();
+  else if (e.key === 'Delete' && sel.size) trashItems([...sel]);
+  else if (e.key === 'Enter' && sel.size) [...sel].forEach(p => desk.open(p));
+});
+// 点面板以外的地方 = 取消选择
+addEventListener('pointerdown', e => {
+  if (sel.size && !e.target.closest('.face') && !ctxEl.contains(e.target)) selClear();
+});
+addEventListener('resize', closeMenu);
+addEventListener('wheel', closeMenu, { passive: true });
+
+/* 就地重命名：名字变成输入框，回车/失焦提交，Esc 取消 */
+function startRename(ic) {
+  const it = ic._it, nameEl = $('.name', ic);
+  if (!nameEl) return;
+  const base = it.path.split('\\').pop();
+  const keepExt = base !== it.name;          // 软件图标隐藏了 .lnk 等扩展名，改名时自动补回
+  const ta = document.createElement('textarea');
+  ta.className = 'rename'; ta.spellcheck = false;
+  ta.value = ta.defaultValue = keepExt ? it.name : base;
+  nameEl.replaceWith(ta);
+  ta.focus();
+  const dot = ta.value.lastIndexOf('.');
+  ta.setSelectionRange(0, !keepExt && !it.isDir && dot > 0 ? dot : ta.value.length);   // 默认不选中扩展名，跟资源管理器一样
+
+  let done = false;
+  const restore = () => ta.replaceWith(nameEl);
+  const finish = async ok => {
+    if (done) return; done = true;
+    const v = ta.value.trim();
+    if (!ok || !v || v === ta.defaultValue) return restore();
+    const r = await desk.rename(it.path, v, keepExt);
+    if (r.error) { toast(r.error, true); return restore(); }
+    // 新路径接替旧路径在排序里的位置，改名后图标不跳到末尾
+    for (const k of Object.keys(config.order || {})) config.order[k] = config.order[k].map(x => x === it.path ? r.path : x);
+    desk.setConfig({ order: config.order });
+    if (iconUrls.has(it.path)) iconUrls.set(r.path, iconUrls.get(it.path));
+    nameEl.textContent = keepExt ? v : r.path.split('\\').pop();
+    restore();
+  };
+  ta.addEventListener('keydown', e => {
+    e.stopPropagation();
+    if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+  });
+  ta.addEventListener('blur', () => finish(true));
+  ta.addEventListener('pointerdown', e => e.stopPropagation());
+}
+
+/* 底部小提示 */
+const toastEl = document.createElement('div');
+toastEl.id = 'toast';
+document.body.appendChild(toastEl);
+let toastTimer = null;
+function toast(msg, bad = false) {
+  toastEl.textContent = msg;
+  toastEl.classList.toggle('bad', bad);
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), bad ? 3500 : 2000);
+}
+
+/* ===================== 桌面图标：应用 / 桌面文件，切换时像立方体一样转过去 ===================== */
+const DESK_TABS = [['apps', '应用'], ['files', '桌面文件']];
+
+function mountDesktop(body) {
+  body.innerHTML = `<div class="seg">${DESK_TABS.map(([k, n]) => `<i data-k="${k}">${n}</i>`).join('')}</div>
+    <div class="stage"><div class="cube">${DESK_TABS.map(([k]) => `<div class="face" data-k="${k}"></div>`).join('')}</div></div>`;
+  const stage = $('.stage', body), cube = $('.cube', body);
+  const faces = [...body.querySelectorAll('.face')];
+  const cleans = faces.map(f => mountIcons(f, f.dataset.k));
+
+  // 立方体的「半个边长」= 面板宽度的一半，面板缩放后跟着变
+  const setHalf = () => stage.style.setProperty('--half', stage.clientWidth / 2 + 'px');
+  const ro = new ResizeObserver(setHalf);
+  ro.observe(stage); setHalf();
+
+  let idx = Math.max(0, DESK_TABS.findIndex(t => t[0] === (config.tabs || {}).desktop));
+  const show = (i, anim = true) => {
+    idx = i;
+    if (!anim) cube.style.transition = 'none';
+    cube.style.setProperty('--rot', -90 * i + 'deg');
+    faces.forEach((f, j) => f.classList.toggle('front', j === i));
+    body.querySelectorAll('.seg i').forEach((t, j) => t.classList.toggle('on', j === i));
+    if (!anim) requestAnimationFrame(() => requestAnimationFrame(() => cube.style.transition = ''));
+  };
+  show(idx, false);
+  // 鼠标悬停 120ms 就切换（短暂划过不算，免得路过时误翻）
+  let hoverTimer = null;
+  const pick = k => {
+    const i = DESK_TABS.findIndex(t => t[0] === k);
+    if (i < 0 || i === idx) return;
+    show(i);
+    config.tabs = { ...(config.tabs || {}), desktop: DESK_TABS[i][0] };
+    saveSoon(['tabs']);
+  };
+  body.querySelectorAll('.seg i').forEach(t => {
+    t.addEventListener('pointerenter', () => { clearTimeout(hoverTimer); hoverTimer = setTimeout(() => pick(t.dataset.k), 120); });
+    t.addEventListener('pointerleave', () => clearTimeout(hoverTimer));
+    t.addEventListener('click', () => { clearTimeout(hoverTimer); pick(t.dataset.k); });
+  });
+  return () => { ro.disconnect(); cleans.forEach(c => c && c()); };
+}
+
+/* ===================== 天气 ===================== */
+function mountWeather(body) {
+  let alive = true, cur = null, trend = null, alOpen = -1;   // alOpen：展开详情的那条预警
+  const WEEK = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+  // 城市列表：第 0 个永远是「当前位置」（自动定位），后面是用户添加的
+  if (!config.cities) {
+    config.cities = config.city ? [config.city] : [];   // 迁移旧版手动设置的单个城市
+    saveSoon(['cities']);
+  }
+  const selIdx = () => Math.min(config.wxSel || 0, config.cities.length);   // 0=当前位置，i=cities[i-1]
+  const selLoc = () => selIdx() === 0 ? null : config.cities[selIdx() - 1];
+
+  // 温度 → 颜色：冷蓝 → 暖橙红
+  const tempColor = t => `hsl(${220 - (clamp(t, -5, 38) + 5) / 43 * 220}, 85%, 62%)`;
+  const md = s => { const d = new Date(s + 'T00:00'); return `${d.getMonth() + 1}/${d.getDate()}`; };
+  // 预警颜色按官方四级；某天被哪些预警覆盖（日期列表上标出来）
+  const LV = { 蓝色: 'blue', 黄色: 'yellow', 橙色: 'orange', 红色: 'red' };
+  const alertsOn = date => (cur.alerts || []).filter(a => a.from <= date && date <= a.to);
+  const range = a => a.from === a.to ? md(a.from) : `${md(a.from)}–${md(a.to)}`;
+  const alertBar = () => {
+    const al = cur.alerts || [];
+    if (!al.length) return '';
+    return `<div class="wx-alerts"><div class="wx-al-chips">${al.map((a, i) => `<span class="wx-al lv-${LV[a.level] || 'gray'} ${a.kind} ${i === alOpen ? 'on' : ''}" data-i="${i}"
+        title="${esc(a.title)} ${range(a)}">${a.icon} ${esc(a.title)}<em>${range(a)}</em></span>`).join('')}</div></div>`;
+  };
+  // 卡片：图标块 + 标题 / 时间 + 等级牌；官方预警正文开头【……】那句拆出来当副标题
+  const KIND_TXT = { official: '官方预警', typhoon: '台风', forecast: '预报推算' };
+  const a2html = a => {
+    const m = /^【([^】]+)】s*/.exec(a.text || '');
+    const meta = a.kind === 'official' ? `${esc((a.issued || '').slice(5).replace('-', '/'))} 发布 · 至 ${md(a.to)}`
+      : `${a.kind === 'typhoon' ? '影响时段' : '预报时段'} ${range(a)}`;
+    return `<div class="al-top"><div class="al-ico">${a.icon}</div>
+        <div class="al-hd"><div class="al-title">${esc(a.title)}</div><div class="al-meta">${meta}</div></div>
+        <span class="al-lv">${a.kind === 'official' ? esc(a.level || '') : KIND_TXT[a.kind]}</span></div>
+      ${m ? `<div class="al-sub">${esc(m[1])}</div>` : ''}<div class="al-body">${esc(m ? a.text.slice(m[0].length) : a.text)}</div>`;
+  };
+
+  /* 主页和城市页是立方体的两个面：点城市名，立方体向左转把城市页转到正面；选好城市再向右转回来 */
+  body.innerHTML = `<div class="stage"><div class="cube">
+    <div class="face f-main front"><div class="wx-fx"></div><div class="wx-content"></div></div><div class="face f-city"></div></div></div>`;
+  const stage = $('.stage', body), cube = $('.cube', body);
+  const fMain = $('.f-main', body), fCity = $('.f-city', body);
+  const fMainC = $('.wx-content', fMain);
+  // 主页底层的天气动态背景：「玻璃窗上的天气」（glassfx.js），跟着当前城市的实况切换
+  const fx = createGlassFx($('.wx-fx', fMain));
+  window.__wxFx = fx;   // 调试用
+
+  // 右上角的天气白噪音开关：开着就按当前实况播放对应的环境声；滚轮调音量；右键选这种天气用哪段录音。
+  // 录音在桌面「天气白噪音\<天气>\」里，选过的记在 config.wxNoisePick[kind]，没选用第一个；文件夹空了退回合成音
+  const noiseBtn = document.createElement('div');
+  noiseBtn.className = 'wx-noise';
+  noiseBtn.innerHTML = `<svg viewBox="0 0 24 24"></svg><span class="eq"><i></i><i></i><i></i></span><span class="vol"></span>`;
+  fMain.appendChild(noiseBtn);
+  const SPK = '<path d="M4 9v6h4l5 4V5L8 9H4z"/>';
+  const SPK_ON = SPK + '<path d="M16 8.5a4.5 4.5 0 0 1 0 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>';
+  const SPK_OFF = SPK + '<path d="m15.5 8.5 6 7m0-7-6 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>';
+  const noiseVol = () => (config.wxNoiseVol == null ? 0.5 : config.wxNoiseVol);
+  const noiseSync = () => {
+    noiseBtn.classList.toggle('on', !!config.wxNoise);
+    $('svg', noiseBtn).innerHTML = config.wxNoise ? SPK_ON : SPK_OFF;
+    noiseBtn.title = `天气白噪音：${config.wxNoise ? '开' : '关'}（点击开关，滚轮调音量 ${Math.round(noiseVol() * 100)}%，右键选声音）`;
+  };
+  const noiseFiles = async () => { try { return await desk.wxSoundList(); } catch { return { names: {}, files: {} }; } };
+  const noisePick = (kind, files) => {
+    const p = (config.wxNoisePick || {})[kind];
+    return files.includes(p) ? p : files[0] || null;
+  };
+  // 按当前实况（或 kind 指定的天气，试听用）播放
+  const noisePlay = async kind => {
+    if (!config.wxNoise) return WxSound.ambient(null);
+    kind = kind || fx.kind || 'cloudy';
+    const { files } = await noiseFiles();
+    WxSound.ambient(kind, noisePick(kind, files[kind] || []));
+  };
+  noiseBtn.onclick = e => {
+    e.stopPropagation();
+    config.wxNoise = !config.wxNoise; saveSoon(['wxNoise']);
+    WxSound.volume(noiseVol());
+    noisePlay();
+    noiseSync();
+  };
+  // 右键：列出这种天气文件夹里的录音，点一条 = 选定并立刻试听；「其它天气」进二级列表
+  const noiseMenu = async (x, y, kind) => {
+    const { names, files } = await noiseFiles();
+    const list = files[kind] || [], pick = noisePick(kind, list);
+    const items = list.map(f => ({
+      label: (f === pick ? '✓ ' : ' ') + esc(f.replace(/\.[^.]+$/, '')), bold: f === pick,
+      run: () => {
+        config.wxNoisePick = { ...config.wxNoisePick, [kind]: f }; saveSoon(['wxNoisePick']);
+        if (!config.wxNoise) { config.wxNoise = true; saveSoon(['wxNoise']); noiseSync(); }
+        WxSound.volume(noiseVol());
+        WxSound.ambient(kind, f);
+      },
+    }));
+    if (!list.length) items.push({ label: `「${names[kind] || kind}」文件夹是空的，正在用合成音`, run: () => {} });
+    openListMenu(x, y, noiseBtn, [
+      { label: `${names[kind] || kind}${kind === fx.kind ? '（当前天气）' : '（试听）'}`, bold: true, run: () => {} },
+      '-', ...items, '-',
+      { label: '其它天气…', icon: 'more', run: () => openListMenu(x, y, noiseBtn,
+        Object.entries(names).map(([k, zh]) => ({ label: `${zh}（${(files[k] || []).length}）${k === fx.kind ? ' · 当前' : ''}`, run: () => noiseMenu(x, y, k) }))) },
+      { label: '打开这个文件夹', icon: 'folder', run: () => desk.wxSoundOpen(kind) },
+    ]);
+  };
+  noiseBtn.addEventListener('contextmenu', e => {
+    e.preventDefault(); e.stopPropagation();
+    noiseMenu(e.clientX, e.clientY, fx.kind || 'cloudy');
+  });
+  let volTimer = null;
+  noiseBtn.addEventListener('wheel', e => {
+    e.preventDefault(); e.stopPropagation();
+    config.wxNoiseVol = Math.round(clamp(noiseVol() + (e.deltaY < 0 ? 0.05 : -0.05), 0, 1) * 100) / 100;
+    saveSoon(['wxNoiseVol']);
+    WxSound.volume(config.wxNoiseVol);
+    $('.vol', noiseBtn).textContent = Math.round(config.wxNoiseVol * 100) + '%';
+    noiseBtn.classList.add('showvol'); clearTimeout(volTimer);
+    volTimer = setTimeout(() => noiseBtn.classList.remove('showvol'), 1200);
+    noiseSync();
+  }, { passive: false });
+  WxSound.volume(noiseVol());
+  noiseSync();
+  const setHalf = () => stage.style.setProperty('--half', stage.clientWidth / 2 + 'px');
+  const ro = new ResizeObserver(setHalf);
+  ro.observe(stage); setHalf();
+
+  let view = 'main';
+  const turn = v => {
+    view = v;
+    cube.style.setProperty('--rot', v === 'cities' ? '-90deg' : '0deg');
+    fMain.classList.toggle('front', v === 'main');
+    fCity.classList.toggle('front', v === 'cities');
+  };
+
+  // 未来 30 天竖向列表（从明天起）：前 15 天正式预报（第 16 天常不完整，不用），后面接长期趋势；
+  // 每行一条温度条，所有行左端对齐，长度 = 当天最高温（按 30 天里的温度范围缩放），上下一比就看出冷热；
+  // 条分两段：左段到最低温（淡），右段最低→最高（亮，低温色渐变到高温色）
+  const list = () => {
+    // 今天的情况顶部已经显示了（实况），列表从明天开始。全天汇总的天气码取的是当天最坏的，
+    // 跟实况放在一起会出现「上面晴、下面雷阵雨」的矛盾
+    let days = cur.days.slice(1, 15);
+    if (trend) days = days.concat(trend.filter(t => t.date > days[days.length - 1].date)).slice(0, 29);
+    const lo = Math.min(...days.map(d => d.min)), hi = Math.max(...days.map(d => d.max));
+    const base = lo - Math.max((hi - lo) * 0.35, 3);   // 起点比 30 天最低温再低一截，最冷那天的条也不会短到看不见
+    const pos = v => (v - base) / (hi - base) * 100;
+    return days.map((d, i) => {
+      const dt = new Date(d.date + 'T00:00');
+      const label = i === 0 ? '明天' : WEEK[dt.getDay()];
+      const l = pos(d.min), w = Math.max(pos(d.max) - l, 3);
+      const on = alertsOn(d.date), top = on[0];
+      const warn = top ? ` warn lv-${LV[top.level] || 'gray'}` : '';
+      const tip = on.map(a => `
+${a.icon} ${a.title}`).join('');
+      return `<div class="wx-row ${d.trend ? 'trend' : ''} ${dt.getDay() % 6 === 0 ? 'weekend' : ''}${warn}" title="${d.text || ''}${d.trend ? '（长期趋势，仅供参考）' : ''} · ${d.min}° ~ ${d.max}°${esc(tip)}">
+        <span class="lbl">${label}</span><span class="dt">${md(d.date)}</span>
+        <span class="ico">${d.icon || ''}</span><span class="txt">${d.text || ''}</span>
+        <span class="rng"><span class="track"><span class="low" style="width:${l}%;--a:${tempColor(d.min)}"></span>
+          <span class="bar" style="left:${l}%;width:${w}%;--a:${tempColor(d.min)};--b:${tempColor(d.max)}"></span></span>
+        <span class="tv"><span class="lo">${d.min}°</span>~<span class="hi">${d.max}°</span></span></span></div>`;
+    }).join('');
+  };
+
+  let scrollKeep = 0;
+  const render = () => {
+    if (!cur) return;
+    fMainC.classList.remove('switching');
+    const old = $('.wx-list', fMain);
+    scrollKeep = old ? old.scrollTop : scrollKeep;
+    const t = cur.days[0];
+    fx.set(weatherKind(cur.now.code, cur.now.isDay));
+    if (config.wxNoise) noisePlay();   // 白噪音跟着实况天气换
+    fMainC.innerHTML = `
+      <div class="wx-page">
+      <div class="wx-now">
+        <div class="wx-city" title="切换城市">${esc(cur.city)}<span class="chev">›</span></div>
+        <div class="wx-temp">${cur.now.temp}<span class="deg">°</span></div>
+        <div class="wx-cond"><span title="实况${cur.now.time ? ' · ' + cur.now.time + ' 观测' : ''}">${cur.now.icon} ${cur.now.text}</span><span class="wx-hl">${t.text !== cur.now.text ? `今天${t.text}<i></i>` : ''}最低 ${t.min}°<i></i>最高 ${t.max}°</span></div>
+      </div>
+      ${alertBar()}
+      <div class="wx-sheets"><div class="wx-cutbox">
+        <div class="wx-under"><svg class="wx-edge"><polyline/></svg><div class="wx-al-card"><div class="wx-al-detail"></div></div></div>
+        <div class="wx-lower"><div class="wx-lower-in"><canvas class="wx-mirror"></canvas><div class="wx-list">${list()}</div>
+          <svg class="wx-edge"><polyline/></svg></div></div>
+      </div></div>
+      </div>`;
+    // 重绘（例如趋势数据到了）时保持滚动位置
+    $('.wx-list', fMain).scrollTop = scrollKeep;
+    $('.wx-city', fMain).onclick = () => { renderCities(); turn('cities'); };
+    /* 预警 = 主页底下垫着的另一张纸。点胶囊：整张主页从「胶囊 / 每日天气」分界线切成上下两半，
+       上半张不动；下半张连同它那块玻璃雨滴背景一起往下滑，露出压在底下的预警卡片。
+       背景是 WebGL 实时画的，没法真切开 —— 下半张里放一块 2D 画布，切开期间每帧把背景整帧复制过来，
+       按切口位置对齐，滑下去时背景跟着走；合上后停止复制。不整页重绘（会打断动画），只改 --cut */
+    const sheets = $('.wx-sheets', fMain), det = $('.wx-al-detail', fMain);
+    const lower = $('.wx-lower', fMain), mirror = $('.wx-mirror', fMain);
+    const mctx = mirror && mirror.getContext('2d');
+    const copyFx = cv => {
+      if (mirror.width !== cv.width || mirror.height !== cv.height) { mirror.width = cv.width; mirror.height = cv.height; }
+      mctx.drawImage(cv, 0, 0);
+    };
+    // 切口上的折角：放在点中那颗胶囊的正下方（用屏幕坐标的比例换算，立方体的 3D 缩放不影响）
+    const NOTCH_T = 14, NOTCH_W = 20;
+    const placeNotch = () => {
+      const box = $('.wx-cutbox', fMain), chip = fMain.querySelector('.wx-al.on'), bw = box.offsetWidth;
+      const br = box.getBoundingClientRect(), cr = chip ? chip.getBoundingClientRect() : null;
+      let px = cr ? ((cr.left + cr.width / 2) - br.left) / br.width * bw : bw / 2;
+      px = Math.round(clamp(px, NOTCH_W + 14, bw - NOTCH_W - 14));
+      sheets.style.setProperty('--px', px + 'px');
+      const pts = `0,${NOTCH_T} ${px - NOTCH_W},${NOTCH_T} ${px - 5},2 ${px},0.6 ${px + 5},2 ${px + NOTCH_W},${NOTCH_T} ${bw},${NOTCH_T}`;
+      sheets.querySelectorAll('.wx-edge').forEach(e => { e.setAttribute('viewBox', `0 0 ${bw} ${NOTCH_T + 2}`); e.firstChild.setAttribute('points', pts); });
+    };
+    const split = on => {
+      fx.onFrame = on ? copyFx : null;
+      if (on && !sheets.classList.contains('split')) {
+        sheets.style.setProperty('--y', fMainC.offsetTop + sheets.offsetTop + 'px');   // 切口离模块顶端多远
+        mirror.style.width = fMain.clientWidth + 'px'; mirror.style.height = fMain.clientHeight + 'px';
+        placeNotch();   // 只在刚切开时定位；开着换别的预警，折角不跳
+      }
+      sheets.classList.toggle('split', on);
+    };
+    const openAl = (anim) => {
+      fMain.querySelectorAll('.wx-al').forEach(x => x.classList.toggle('on', +x.dataset.i === alOpen));
+      if (!anim) sheets.classList.add('still');
+      if (alOpen < 0) {
+        sheets.classList.remove('open'); sheets.style.setProperty('--cut', '0px');
+        if (!anim) split(false);   // 有动画时等滑回去再撤掉背景复制（transitionend）
+      } else {
+        split(true);
+        const a = cur.alerts[alOpen], under = $('.wx-under', fMain);
+        under.className = `wx-under lv-${LV[a.level] || 'gray'}`;
+        det.innerHTML = a2html(a);
+        det.scrollTop = 0;
+        // 拉开到正好露出整张卡片；太长就给下半张留 56px 的边，卡片里自己滚
+        const need = det.scrollHeight + 18;
+        const h = Math.max(Math.min(need, sheets.clientHeight + 10 - 56), 70) + 'px';
+        sheets.style.setProperty('--cut', h); sheets.style.setProperty('--card', h);
+        sheets.classList.add('open');
+      }
+      if (!anim) { void sheets.offsetHeight; sheets.classList.remove('still'); }
+    };
+    if (sheets) {
+      lower.addEventListener('transitionend', e => { if (e.target === lower && alOpen < 0) split(false); });
+      openAl(false);
+    }
+    fMain.querySelectorAll('.wx-al').forEach(c => c.onclick = () => {
+      const i = +c.dataset.i, was = alOpen;
+      alOpen = i === alOpen ? -1 : i;
+      if (was >= 0 && alOpen >= 0) { det.classList.remove('swap'); void det.offsetWidth; det.classList.add('swap'); }   // 换一条：卡片内容淡入
+      else WxSound.split(alOpen >= 0);   // 切开 / 合上的音效
+      openAl(true);
+    });
+  };
+
+  /* ---- 城市页：已添加的城市 + 搜索 ---- */
+  const back = () => { turn('main'); loadTrend(); };
+  const select = i => {
+    if (i !== selIdx()) {
+      config.wxSel = i; saveSoon(['wxSel']);
+      scrollKeep = 0;
+      // 先把主页的城市名立刻换掉、旧数据压暗，数据到了再整页重绘 —— 点完马上就是新城市，不用干等
+      const nm = i === 0 ? (config.autoCity || '当前位置') : config.cities[i - 1].name;
+      const c = $('.wx-city', fMainC);
+      if (c && c.firstChild) c.firstChild.textContent = nm;
+      fMainC.classList.add('switching');
+      load();                // 主页一边转回来一边换数据
+    }
+    back();
+  };
+
+  // 城市列表每行右侧的今日天气：图标 + 最低~最高温。按坐标缓存 20 分钟，翻进城市页不用每次都重拉
+  const rowCache = new Map();
+  const rowKey = c => c ? `${c.lat.toFixed(2)},${c.lon.toFixed(2)}` : 'auto';
+  const rowHtml = w => { const t = w.days[0]; return `<span class="ic" title="${w.now.text} · 现在 ${w.now.temp}°">${w.now.icon}</span>${t.min}°~${t.max}°`; };
+  const rowWx = c => { const h = rowCache.get(rowKey(c)); return h && Date.now() - h.t < 20 * 60e3 ? rowHtml(h.w) : ''; };
+  const fillRowWx = rows => rows.forEach(async (c, i) => {
+    const loc = i === 0 ? null : c, key = rowKey(loc);
+    const h = rowCache.get(key);
+    if (h && Date.now() - h.t < 20 * 60e3) return;
+    // 正在显示的那个城市主页已经拉过了，直接用
+    let w = cur && (i === 0 ? cur.auto : !cur.auto && rowKey(cur) === key) ? cur : null;
+    if (!w) try { w = await desk.weatherOf(loc); } catch { return; }
+    if (!alive) return;
+    rowCache.set(key, { w, t: Date.now() });
+    const el = fCity.querySelector(`.wx-saved .wx-crow[data-wk="${key}"] .wq`);   // 按坐标找行：等数据期间删过城市，序号会变
+    if (el) el.innerHTML = rowHtml(w);
+  });
+
+  const renderCities = () => {
+    const rows = [{ name: config.autoCity || '当前位置', auto: true }, ...config.cities];
+    fCity.innerHTML = `
+      <div class="wx-page wx-cv">
+        <div class="wx-cv-head"><span class="back">‹ 返回</span><span class="title">城市</span><span></span></div>
+        <div class="wx-search"><span class="ic">🔍</span><input placeholder="搜索城市，如 杭州 / 广州市 / London"></div>
+        <div class="wx-results"></div>
+        <div class="wx-saved">${rows.map((c, i) => `
+          <div class="wx-crow ${i === selIdx() ? 'on' : ''}" data-i="${i}" data-wk="${rowKey(i === 0 ? null : c)}">
+            <span class="nm">${i === 0 ? '📍 ' : ''}${esc(c.name)}</span>
+            <span class="sub">${i === 0 ? '当前位置（自动定位）' : esc([c.admin, c.country].filter(Boolean).join(' · '))}</span>
+            <span class="wq">${rowWx(i === 0 ? null : c)}</span>
+            <span class="ok">${i === selIdx() ? '✓' : ''}</span><span class="x" ${i ? 'title="删除">✕' : '>'}</span>
+          </div>`).join('')}</div>
+      </div>`;
+    fillRowWx(rows);
+    $('.back', fCity).onclick = back;
+    fCity.querySelectorAll('.wx-saved .wx-crow').forEach(r => r.onclick = e => {
+      const i = +r.dataset.i;
+      if (e.target.classList.contains('x')) {
+        const wasSel = selIdx() === i;
+        config.cities = config.cities.filter((_, j) => j !== i - 1);
+        if (wasSel) config.wxSel = 0;
+        else if (selIdx() > i) config.wxSel = selIdx() - 1;
+        saveSoon(['cities', 'wxSel']);
+        if (wasSel) { scrollKeep = 0; load(); }   // 删的是正在显示的城市 → 主页换回当前位置
+        renderCities();
+        return;
+      }
+      select(i);
+    });
+
+    const inp = $('.wx-search input', fCity), res = $('.wx-results', fCity);
+    let timer = null, q = 0;
+    inp.oninput = () => {
+      clearTimeout(timer);
+      const v = inp.value.trim();
+      if (!v) { res.innerHTML = ''; return; }
+      res.innerHTML = '<div class="hint">搜索中…</div>';
+      timer = setTimeout(async () => {
+        const my = ++q;
+        let found = [];
+        try { found = await desk.searchCity(v); } catch { if (my === q) res.innerHTML = '<div class="hint">搜索失败，检查网络</div>'; return; }
+        if (my !== q) return;
+        res.innerHTML = found.length ? found.map((c, k) => `<div class="wx-crow res" data-k="${k}"><span class="nm">${esc(c.name)}</span>
+          <span class="sub">${esc([c.admin, c.country].filter(Boolean).join(' · '))}</span></div>`).join('')
+          : '<div class="hint">没找到，换个写法试试（比如去掉「市」「区」）</div>';
+        res.querySelectorAll('.res').forEach(r => r.onclick = () => {
+          const c = found[+r.dataset.k];
+          let i = config.cities.findIndex(x => Math.abs(x.lat - c.lat) < 0.01 && Math.abs(x.lon - c.lon) < 0.01);
+          if (i < 0) { config.cities = [...config.cities, c]; i = config.cities.length - 1; saveSoon(['cities']); }
+          select(i + 1);
+        });
+      }, 350);
+    };
+    inp.onkeydown = e => {
+      if (e.key === 'Escape') back();
+      if (e.key === 'Enter') { const first = res.querySelector('.res'); if (first) first.click(); }
+    };
+    setTimeout(() => inp.focus(), 450);   // 等转到一半再聚焦，免得转动时光标闪
+  };
+
+  const loadTrend = async () => {
+    if (!cur || trend) return;
+    const at = cur;
+    try { const t = await desk.weatherTrend({ lat: cur.lat, lon: cur.lon }); if (alive && cur === at) { trend = t; render(); } }
+    catch {}   // 拿不到就只显示 15 天正式预报
+  };
+
+  let seq = 0;
+  const load = async () => {
+    const my = ++seq;
+    try {
+      const w = await desk.weatherOf(selLoc());
+      if (!alive || my !== seq) return;
+      if (!cur || cur.city !== w.city) alOpen = -1;
+      cur = w; trend = w.ext && w.ext.length ? w.ext : null;   // 中国天气网自带延伸期预报，就不用再拉 GFS 集合预报
+      if (w.auto && config.autoCity !== w.city) { config.autoCity = w.city; saveSoon(['autoCity']); }
+      render();
+      loadTrend();
+    } catch {
+      if (alive && my === seq) fMainC.classList.remove('switching');
+      if (alive && my === seq && !cur) fMainC.innerHTML = `<div class="empty">天气获取失败，稍后自动重试</div>`;
+    }
+  };
+  // 主页上鼠标在模块任何位置滚轮，都滚动日期列表
+  body.addEventListener('wheel', e => {
+    if (view !== 'main') return;
+    const l = $('.wx-list', fMain);
+    if (l && !l.contains(e.target) && !e.target.closest('.wx-under, .wx-al-chips, .wx-noise')) l.scrollTop += e.deltaY;
+  }, { passive: true });
+  fMainC.innerHTML = `<div class="empty">天气加载中…</div>`;
+  load();
+  const timer = setInterval(load, 30 * 60 * 1000);
+  return () => { alive = false; clearInterval(timer); ro.disconnect(); fx.destroy(); WxSound.ambient(null); };
+}
+
+/* ===================== 股票：A股 / 港股 / 美股 / 虚拟币 =====================
+ * 跟天气模块一样是个立方体：正面 = 列表（不分市场）；点某一只 → 向左转到右侧面的详情（K 线）；
+ * 点「＋」→ 向右转到左侧面的搜索页，搜到点一下就加进自选并转回来。
+ * 自选存在 config.stockWatch = [{ m: 'cn'|'hk'|'us'|'crypto', c: 代码, n: 名字 }]。绿涨红跌 */
+const SK_MKT = { cn: 'A股', hk: '港股', us: '美股', crypto: '币' };
+// 详情页的周期：A股有 30 分钟 / 1 小时 K 线，港美股腾讯只给分时和日周月
+const SK_TF = {
+  crypto: [['1m', '1分钟'], ['30m', '30分钟'], ['1h', '1小时'], ['1d', '1天'], ['1w', '1周'], ['1M', '1月']],
+  cn: [['min', '分时'], ['30m', '30分钟'], ['1h', '1小时'], ['1d', '1天'], ['1w', '1周'], ['1M', '1月']],
+  hk: [['min', '分时'], ['1d', '1天'], ['1w', '1周'], ['1M', '1月']],
+  us: [['min', '分时'], ['1d', '1天'], ['1w', '1周'], ['1M', '1月']],
+};
+const SK_SESSION = { cn: 241, hk: 331, us: 391 };   // 分时一整天有几分钟，横轴按整天铺开
+const SK_PICKS = [   // 搜索框空着时给的常用项
+  { m: 'cn', c: 'sh000001', n: '上证指数' }, { m: 'cn', c: 'sz399001', n: '深证成指' }, { m: 'cn', c: 'sz399006', n: '创业板指' },
+  { m: 'cn', c: 'sh000300', n: '沪深300' }, { m: 'hk', c: 'hkHSI', n: '恒生指数' }, { m: 'hk', c: 'hkHSTECH', n: '恒生科技指数' },
+  { m: 'us', c: 'us.IXIC', n: '纳斯达克' }, { m: 'us', c: 'us.DJI', n: '道琼斯' }, { m: 'us', c: 'us.INX', n: '标普500' },
+  { m: 'crypto', c: 'BTCUSDT', n: 'BTC' }, { m: 'crypto', c: 'ETHUSDT', n: 'ETH' }, { m: 'crypto', c: 'SOLUSDT', n: 'SOL' },
+];
+const SK_DEFAULT = [SK_PICKS[0], SK_PICKS[4], SK_PICKS[6], { m: 'us', c: 'usNVDA', n: '英伟达' }, SK_PICKS[9], SK_PICKS[10]];
+
+// 界面上显示的代码：sh600519 → 600519，usAAPL → AAPL，us.DJI → DJI，BTCUSDT → BTC/USDT
+const skCode = it => it.m === 'crypto' ? it.c.replace(/(USDT|USDC|FDUSD)$/, '/$1')
+  : it.m === 'us' ? it.c.slice(2).replace(/^\./, '') : it.c.replace(/^(sh|sz|bj|hk)/, '');
+const skDec = (m, p) => m === 'crypto' ? (p >= 100 ? 2 : p >= 1 ? 4 : p >= 0.01 ? 5 : 8) : m === 'hk' && p < 100 ? 3 : 2;
+const skPrice = (m, p) => p == null ? '--' : p.toLocaleString('en-US', { minimumFractionDigits: skDec(m, Math.abs(p)), maximumFractionDigits: skDec(m, Math.abs(p)) });
+const skPct = p => (p > 0 ? '+' : '') + (p || 0).toFixed(2) + '%';
+const skCls = p => p > 0 ? 'up' : p < 0 ? 'down' : 'flat';
+const skBig = v => !Number.isFinite(v) || !v ? '--' : v >= 1e8 ? (v / 1e8).toFixed(2) + '亿' : v >= 1e4 ? (v / 1e4).toFixed(2) + '万' : (+v.toFixed(2)).toString();
+
+// 旧版「行情」模块的自选（config.watch：币安交易对 + 新浪美股代码 gb_xxx）迁移过来
+function skMigrate() {
+  if (config.stockWatch) return;
+  const w = config.watch;
+  config.stockWatch = w ? [
+    ...(w.crypto || []).map(c => ({ m: 'crypto', c, n: c.replace(/(USDT|USDC|FDUSD)$/, '') })),
+    ...(w.us || []).map(c => ({ m: 'us', c: 'us' + c.replace(/^gb_/, '').replace('$', '.').toUpperCase(), n: '' })),
+  ] : SK_DEFAULT.map(x => ({ ...x }));
+  saveSoon(['stockWatch']);
+}
+
+/* 立方体面里的列表自己接管滚轮：Chromium 对 preserve-3d + backface-visibility 里的滚动容器做合成线程滚动命中时，
+ * 窗口被遮挡 / 后台久了 GPU 图层重建后会命中失败，滚轮就再也滚不动（要重载才好）。
+ * 所以不靠原生滚动：滚轮一律 preventDefault，按当前正面找到要滚的列表直接改 scrollTop。pick(e) 返回列表元素或 null（null = 不管，交给原生） */
+function cubeWheel(body, pick) {
+  body.addEventListener('wheel', e => {
+    if (e.ctrlKey || !e.deltaY) return;   // 横向滚动 / 缩放照旧交给原生
+    const l = pick(e);
+    if (!l) return;
+    e.preventDefault();
+    const k = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? l.clientHeight : 1;
+    l.scrollTop += e.deltaY * k;
+  }, { passive: false });
+}
+
+function mountStocks(body) {
+  skMigrate();
+  let alive = true, view = 'main', cur = null, tf = null, chart = null;
+  const quotes = new Map();   // 代码 → 行情
+
+  body.innerHTML = `<div class="stage"><div class="cube">
+    <div class="face f-main front"></div><div class="face f-detail"></div><div class="face f-search"></div></div></div>`;
+  const stage = $('.stage', body), cube = $('.cube', body);
+  const fMain = $('.f-main', body), fDet = $('.f-detail', body), fSearch = $('.f-search', body);
+  const setHalf = () => stage.style.setProperty('--half', stage.clientWidth / 2 + 'px');
+  const ro = new ResizeObserver(setHalf);
+  ro.observe(stage); setHalf();
+
+  // 详情在右侧面（向左转 -90°），搜索在左侧面（向右转 +90°）
+  const rotate = v => {
+    view = v;
+    cube.style.setProperty('--rot', v === 'detail' ? '-90deg' : v === 'search' ? '90deg' : '0deg');
+    fMain.classList.toggle('front', v === 'main');
+    fDet.classList.toggle('front', v === 'detail');
+    fSearch.classList.toggle('front', v === 'search');
+  };
+
+  /* 详情页自动横屏：模块是竖的（宽 < 高 × 1.25）就临时加宽到 高 × 1.6（最多屏宽 60%），
+   * 模块在屏幕右半边往左长、左半边往右长。只改元素样式，不动保存的布局；回列表 / 进编辑态就还原。
+   * 顺序：先加宽再转过去，先转回来再缩回——加宽过程中立方体的转动动画先关掉，否则 --half 变化会让面错位 */
+  const modEl = body.parentNode;
+  let wide = false, wideTimer = null;
+  const setWide = on => {
+    const p = config.layout && config.layout.stocks;
+    if (!p || on === wide) return false;
+    const W = innerWidth, w = p.w / 100 * W, h = p.h / 100 * innerHeight;
+    const nw = Math.min(Math.max(h * 1.6, w), W * 0.6);
+    if (on && (w >= h * 1.25 || nw <= w + 20)) return false;   // 本来就够横，不用变
+    wide = on;
+    stage.classList.add('resizing');
+    modEl.classList.add('sk-resize');
+    if (on) {
+      const x = p.x / 100 * W;
+      const nx = clamp(x + w / 2 > W / 2 ? x + w - nw : x, 8, W - nw - 8);
+      Object.assign(modEl.style, { left: nx / W * 100 + '%', width: nw / W * 100 + '%', zIndex: 20 });
+    } else {
+      place(modEl, p); modEl.style.zIndex = '';
+    }
+    clearTimeout(wideTimer);
+    wideTimer = setTimeout(() => { stage.classList.remove('resizing'); modEl.classList.remove('sk-resize'); }, 320);
+    return true;
+  };
+  /* 详情页全屏：右下角按钮，模块从当前位置（可能已横屏加宽）动画铺满整个窗口；再点 / Esc / 返回 还原到全屏前的样式。
+   * 同样只改元素样式不动保存的布局；动画期间立方体转动照样关掉（--half 跟着尺寸一路变） */
+  let full = false, fullPrev = null, fullTimer = null;
+  const setFull = on => {
+    if (on === full) return;
+    full = on;
+    stage.classList.add('resizing');
+    modEl.classList.add('sk-zoom');
+    modEl.classList.toggle('sk-full', on);
+    const btn = $('.sk-fs', fDet);
+    if (btn) { btn.title = on ? '退出全屏（Esc）' : '全屏'; $('em', btn).textContent = on ? '退出全屏' : '全屏'; }
+    if (chart) chart.setBig(on);
+    if (on) {
+      const s = modEl.style;
+      fullPrev = { left: s.left, top: s.top, width: s.width, height: s.height, zIndex: s.zIndex };
+      Object.assign(s, { left: '0%', top: '0%', width: '100%', height: '100%', zIndex: 40 });
+    } else if (fullPrev) Object.assign(modEl.style, fullPrev);
+    clearTimeout(fullTimer);
+    fullTimer = setTimeout(() => { stage.classList.remove('resizing'); modEl.classList.remove('sk-zoom'); }, 460);
+  };
+  const turn = v => {
+    const from = view;
+    // 全屏中离开详情：先缩回去，缩完再转
+    if (full && v !== 'detail') { setFull(false); setTimeout(() => { if (alive && !full) turn(v); }, 460); return; }
+    if (v === 'detail' && !document.body.classList.contains('edit') && setWide(true)) {
+      view = v;   // 先记下要去详情（行情刷新据此画详情头），等加宽完再转
+      setTimeout(() => { if (alive && view === 'detail') rotate('detail'); }, 320);
+      return;
+    }
+    rotate(v);
+    if (from === 'detail' && v !== 'detail' && wide) setTimeout(() => { if (alive && view !== 'detail') setWide(false); }, 850);
+  };
+  // 进编辑态立刻还原，免得拖动 / 缩放时按加宽后的尺寸算布局
+  const editMo = new MutationObserver(() => { if (document.body.classList.contains('edit')) { setFull(false); setWide(false); } });
+  editMo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+
+  /* ---------- 正面：一个列表，不分市场 ---------- */
+  let lastTime = '';
+  const renderMain = () => {
+    const list = config.stockWatch;
+    const keep = $('.sk-list', fMain) ? $('.sk-list', fMain).scrollTop : 0;
+    fMain.innerHTML = `
+      <div class="sk-head"><span class="time">${esc(lastTime)}</span><span class="add" title="添加股票 / 币">＋</span></div>
+      <div class="sk-list">${list.length ? list.map(it => {
+        const q = quotes.get(it.c);
+        return `<div class="sk-row" data-c="${esc(it.c)}">
+          <div class="nm"><b>${esc((q && q.name) || it.n || skCode(it))}</b><small><i class="mk mk-${it.m}">${SK_MKT[it.m]}</i>${esc(skCode(it))}</small></div>
+          <div class="p">${q ? skPrice(it.m, q.price) : '--'}${q && q.ext ? `<small class="ext" title="${esc(q.ext.time)}">${q.ext.label} <span class="${skCls(q.ext.pct)}">${skPrice(it.m, q.ext.price)} ${skPct(q.ext.pct)}</span></small>` : ''}</div>
+          <div class="chg ${q ? skCls(q.pct) : 'flat'}">${q ? skPct(q.pct) : '--'}</div>
+          <div class="del" title="移除">✕</div></div>`;
+      }).join('') : '<div class="empty">还没有添加，点右上角 ＋ 添加</div>'}</div>`;
+    $('.sk-list', fMain).scrollTop = keep;
+    $('.add', fMain).onclick = openSearch;
+    fMain.querySelectorAll('.sk-row').forEach(r => r.onclick = e => {
+      const it = config.stockWatch.find(x => x.c === r.dataset.c);
+      if (!it) return;
+      if (e.target.closest('.del')) {
+        config.stockWatch = config.stockWatch.filter(x => x !== it); saveSoon(['stockWatch']);
+        quotes.delete(it.c); renderMain(); return;
+      }
+      openDetail(it);
+    });
+  };
+
+  const loadQuotes = async () => {
+    try {
+      const qs = await desk.stockQuotes(config.stockWatch.map(({ m, c }) => ({ m, c })));
+      if (!alive) return;
+      qs.forEach(q => quotes.set(q.c, q));
+      // 名字回填（迁移来的美股没有中文名）
+      let named = false;
+      config.stockWatch.forEach(it => { const q = quotes.get(it.c); if (q && q.name && it.n !== q.name) { it.n = q.name; named = true; } });
+      if (named) saveSoon(['stockWatch']);
+      const d = new Date();
+      lastTime = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')} 更新`;
+    } catch { lastTime = '行情获取失败'; }
+    if (!alive) return;
+    if (view !== 'search') renderMain();
+    if (view === 'detail' && cur) renderDetailHead();
+  };
+
+  /* ---------- 右侧面：详情 + K 线 ---------- */
+  const openDetail = it => {
+    cur = it;
+    const tfs = SK_TF[it.m];
+    tf = tfs.some(t => t[0] === (config.skTf || {})[it.m]) ? config.skTf[it.m] : '1d';
+    fDet.innerHTML = `
+      <div class="sk-dhead"><span class="back" title="返回（Esc）">‹</span><div class="hd"></div></div>
+      <div class="sk-ext"></div>
+      <div class="sk-stats"></div>
+      <div class="sk-tfs">${tfs.map(([k, n]) => `<i data-v="${k}">${n}</i>`).join('')}</div>
+      <div class="sk-chart"></div>
+      <span class="sk-fs" title="全屏"><svg viewBox="0 0 24 24"><g class="in"><path d="M14 3h7v7M21 3l-7 7M10 21H3v-7M3 21l7-7"/></g><g class="out"><path d="M20 10h-6V4M14 10l7-7M4 14h6v6M10 14l-7 7"/></g></svg><em>全屏</em></span>`;
+    $('.back', fDet).onclick = () => turn('main');
+    $('.sk-fs', fDet).onclick = () => setFull(!full);
+    if (chart) chart.destroy();
+    // 拖到最左边时图表自己来要更早的历史（按当前的股票和周期）
+    chart = createStockChart($('.sk-chart', fDet), before => desk.stockKline({ m: cur.m, c: cur.c }, tf, before));
+    fDet.querySelectorAll('.sk-tfs i').forEach(i => i.onclick = () => {
+      if (tf === i.dataset.v) return;
+      tf = i.dataset.v;
+      config.skTf = { ...(config.skTf || {}), [cur.m]: tf }; saveSoon(['skTf']);
+      markTf(); loadKline(false);
+    });
+    markTf();
+    renderDetailHead();
+    chart.clear('加载中…');
+    turn('detail');
+    loadKline(false);
+  };
+  const markTf = () => fDet.querySelectorAll('.sk-tfs i').forEach(i => i.classList.toggle('on', i.dataset.v === tf));
+
+  const renderDetailHead = () => {
+    const it = cur, q = quotes.get(it.c), cr = it.m === 'crypto';
+    $('.hd', fDet).innerHTML = `
+      <div class="nm"><b>${esc((q && q.name) || it.n || skCode(it))}</b><small><i class="mk mk-${it.m}">${SK_MKT[it.m]}</i>${esc(skCode(it))}${q && q.time ? ' · ' + esc(q.time) : ''}</small></div>
+      <div class="px ${q ? skCls(q.pct) : ''}"><b>${q ? skPrice(it.m, q.price) : '--'}</b>
+        <span>${q ? (q.chg > 0 ? '+' : '') + skPrice(it.m, q.chg) + '&nbsp;&nbsp;' + skPct(q.pct) : ''}</span></div>`;
+    // 美股盘前 / 盘后：单独一行，跟收盘价分开
+    $('.sk-ext', fDet).innerHTML = q && q.ext ? `<span class="lb">${q.ext.label}</span>
+      <b class="${skCls(q.ext.pct)}">${skPrice(it.m, q.ext.price)}</b>
+      <span class="${skCls(q.ext.pct)}">${(q.ext.chg > 0 ? '+' : '') + skPrice(it.m, q.ext.chg)}&nbsp;&nbsp;${skPct(q.ext.pct)}</span>
+      <span class="tm">${esc(q.ext.time)}</span>` : '';
+    const s = (k, v, x) => `<div${x ? ' class="x"' : ''}><span>${k}</span><b>${v}</b></div>`;
+    // x：只在全屏时显示的扩展指标（行情里没有的就不列）
+    const amp = q && (q.amp || (q.prev && q.high && q.low ? (q.high - q.low) / q.prev * 100 : null));
+    const ext = q ? [
+      ['振幅', amp && amp.toFixed(2) + '%'], ['换手率', q.turnover && q.turnover.toFixed(2) + '%'], ['量比', q.volRatio && q.volRatio.toFixed(2)],
+      ['市盈率', q.pe && q.pe.toFixed(2)], ['市净率', q.pb && q.pb.toFixed(2)],
+      ['总市值', q.mcap && skBig(q.mcap)], ['流通市值', q.floatCap && skBig(q.floatCap)],
+      ['涨停', q.limUp && skPrice(it.m, q.limUp)], ['跌停', q.limDown && skPrice(it.m, q.limDown)],
+      ['52周高', q.hi52 && skPrice(it.m, q.hi52)], ['52周低', q.lo52 && skPrice(it.m, q.lo52)],
+    ].filter(([, v]) => v).map(([k, v]) => s(k, v, true)) : [];
+    $('.sk-stats', fDet).innerHTML = q ? [
+      s(cr ? '24h高' : '最高', skPrice(it.m, q.high)), s(cr ? '24h低' : '最低', skPrice(it.m, q.low)),
+      s(cr ? '24h开' : '今开', skPrice(it.m, q.open)), s(cr ? '前收' : '昨收', skPrice(it.m, q.prev)),
+      s(cr ? '24h量' : '成交量', skBig(q.vol) + (q.volUnit || '')), s(cr ? '24h额' : '成交额', skBig(q.amount)),
+      ...ext,
+    ].join('') : '';
+  };
+
+  let kseq = 0;
+  const loadKline = async keepView => {
+    const my = ++kseq, it = cur, t = tf;
+    try {
+      const d = await desk.stockKline({ m: it.m, c: it.c }, t);
+      if (!alive || my !== kseq || cur !== it || tf !== t) return;
+      const q = quotes.get(it.c), last = d.bars[d.bars.length - 1];
+      const p = last ? last.c : q ? q.price : 1;
+      chart.set(d, { dec: skDec(it.m, p), prev: q && q.prev, session: SK_SESSION[it.m], volUnit: it.m === 'cn' ? '手' : '',
+        empty: t === 'min' ? '今天还没有分时数据（未开盘 / 休市）' : '暂无数据' }, keepView);
+    } catch (e) {
+      if (alive && my === kseq && !keepView) chart.clear('K 线获取失败：' + String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
+    }
+  };
+
+  /* ---------- 左侧面：搜索添加 ---------- */
+  const openSearch = () => {
+    fSearch.innerHTML = `
+      <div class="sk-shead"><span class="back">‹ 返回</span><span class="title">添加</span><span></span></div>
+      <div class="wx-search"><span class="ic">🔍</span><input placeholder="名称 / 代码 / 拼音，如 茅台、00700、AAPL、BTC"></div>
+      <div class="sk-results"></div>`;
+    $('.back', fSearch).onclick = () => { turn('main'); renderMain(); };
+    const inp = $('input', fSearch), res = $('.sk-results', fSearch);
+    let found = [];
+    const has = it => config.stockWatch.some(x => x.c === it.c);
+    const show = (list, title) => {
+      found = list;
+      res.innerHTML = (title ? `<div class="hint">${title}</div>` : '') + list.map((q, k) => `
+        <div class="sk-res ${has(q) ? 'added' : ''}" data-k="${k}">
+          <div class="nm"><b>${esc(q.name || q.n || skCode(q))}</b><small><i class="mk mk-${q.m}">${SK_MKT[q.m]}</i>${esc(skCode(q))}</small></div>
+          ${q.price != null ? `<div class="p">${skPrice(q.m, q.price)}</div><div class="chg ${skCls(q.pct)}">${skPct(q.pct)}</div>` : '<div></div><div></div>'}
+          <div class="st">${has(q) ? '✓' : '＋'}</div></div>`).join('');
+      res.querySelectorAll('.sk-res').forEach(r => r.onclick = () => {
+        const q = found[+r.dataset.k];
+        if (!has(q)) {
+          config.stockWatch = [...config.stockWatch, { m: q.m, c: q.c, n: q.name || q.n || '' }];
+          saveSoon(['stockWatch']);
+          if (q.price != null) quotes.set(q.c, q);
+          loadQuotes();
+        }
+        turn('main');
+        renderMain();
+        // 新加的那一行滚到可见处并闪一下
+        const el = [...fMain.querySelectorAll('.sk-row')].find(x => x.dataset.c === q.c);
+        if (el) { el.scrollIntoView({ block: 'nearest' }); el.classList.add('fresh'); }
+      });
+    };
+    show(SK_PICKS, '常用');
+    let timer = null, qn = 0;
+    inp.oninput = () => {
+      clearTimeout(timer);
+      const v = inp.value.trim();
+      if (!v) { qn++; return show(SK_PICKS, '常用'); }
+      res.innerHTML = '<div class="hint">搜索中…</div>';
+      timer = setTimeout(async () => {
+        const my = ++qn;
+        let list;
+        try { list = await desk.stockSearch(v); } catch { if (my === qn) res.innerHTML = '<div class="hint">搜索失败，检查网络</div>'; return; }
+        if (my !== qn) return;
+        if (list.length) show(list);
+        else res.innerHTML = '<div class="hint">没找到。A股输 6 位代码，港股 5 位，美股输字母代码，币输币名（如 SOL）</div>';
+      }, 300);
+    };
+    inp.onkeydown = e => {
+      if (e.key === 'Escape') { turn('main'); renderMain(); }
+      if (e.key === 'Enter') { const first = res.querySelector('.sk-res'); if (first) first.click(); }
+    };
+    turn('search');
+    setTimeout(() => inp.focus(), 450);   // 等转到一半再聚焦
+  };
+
+  // Esc 从详情页返回
+  const onKey = e => { if (e.key === 'Escape' && view === 'detail' && !document.body.classList.contains('edit')) full ? setFull(false) : turn('main'); };
+  addEventListener('keydown', onKey);
+
+  renderMain();
+  cubeWheel(body, () => view === 'main' ? $('.sk-list', fMain) : view === 'search' ? $('.sk-results', fSearch) : null);
+  loadQuotes();
+  // 列表 15 秒刷新；详情页的 K 线：分钟级 15 秒一次，日线以上 60 秒一次
+  let tick = 0;
+  const timer = setInterval(() => {
+    tick++;
+    loadQuotes();
+    if (view === 'detail' && cur && (['min', '1m', '30m', '1h'].includes(tf) || tick % 4 === 0)) loadKline(true);
+  }, 15 * 1000);
+  return () => { alive = false; clearInterval(timer); clearTimeout(wideTimer); clearTimeout(fullTimer); ro.disconnect(); editMo.disconnect(); removeEventListener('keydown', onKey); if (chart) chart.destroy(); };
+}
+
+/* ===================== 经济指标 =====================
+ * 正面 = 一块大玻璃面板，里面一格一个指标（名字 + 单位 | 现价 + 涨跌幅）；点「＋」向左转到添加页（立方体右侧面），
+ * 添加页 = 常用指标分组 + 搜索（指数 / 股票 / 币走股票模块的搜索）。
+ * 指标存在 config.econWatch = [{ s: 'stock'|'sina'|'oil', c, m?, g?, n: 显示名, u?: 单位 }]，s/c/m/g 含义见 data.js 的 econ()。
+ * 油价按省份（config.econProv = { name, c }，第一次按 IP 自动定位）；网页上只有现价，
+ * 调价前的价格自己记在 config.econOil = { id: { p, prev } }，见过一次调价之后才有涨跌幅。
+ * 外观：config.econCols 列数（0 = 自动），config.econTheme 主题（heat 热力 / ink 墨黑 / paper 纸白 / glass 玻璃）
+ * 点某个方块 → 向右转到左侧面的详情（价格 + 走势 K 线，右下角可全屏）。模块太矮 / 太窄时先往下拉高、再左右加宽，
+ * 尺寸够了才转过去；回来时反过来：先转回、再收窄、再缩矮。周期记在 config.ecTf = { 来源类别: tf } */
+/* ===================== 模块设置条（通用） =====================
+ * 模块自己的设置（主题、列数、添加…）一律放这里：挂在模块外面，默认在下方，下面放不下放上方，
+ * 上下都放不下（模块几乎占满整屏高）才浮在模块底部。只在编辑态出现，不占模块大小。
+ * 用法：const { el, place, dispose } = modCfg(body)；往 el 里填内容后调 place()，卸载时 dispose()。
+ * 注意 el 是 body 的子节点，模块重画内容时别整个覆盖 body.innerHTML。 */
+function modCfg(body) {
+  const el = document.createElement('div');
+  el.className = 'ec-cfg mod-cfg edit-live';
+  body.appendChild(el);
+  const place = () => {
+    const r = body.getBoundingClientRect(), h = el.offsetHeight + 16;
+    const below = r.bottom + h <= innerHeight, above = !below && r.top - h >= 0;
+    el.classList.toggle('above', above);
+    el.classList.toggle('inside', !below && !above);
+  };
+  // 进出编辑态、拖动 / 缩放模块时重新判断（隐藏时量不到高度，等显示出来的下一帧再量）
+  const mo = new MutationObserver(() => requestAnimationFrame(place));
+  mo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  mo.observe(body.parentNode, { attributes: true, attributeFilter: ['style'] });
+  return { el, place, dispose: () => mo.disconnect() };
+}
+
+/* ===================== 多面旋转（通用） =====================
+ * stage = .stage，里面第一个子元素是 .cube，faces = cube 里的 .face。面平均排在一圈上：
+ * 4 面是立方体，5 面以上是棱柱（面心到轴的距离 = 宽/2 ÷ tan(π/n)）；2、3 面也按 90° 排，转起来跟其它模块的立方体一样。
+ * turn(i)：转到第 i 面，满一圈（≥4 面）时走最近的方向；step(±1)：往后 / 往前转一面，可以一直转下去（壁纸用）。
+ * 面的 transform 由这里写在行内，覆盖 .face:nth-child(n) 的通用规则。 */
+function spinner(stage, faces) {
+  const cube = stage.firstElementChild, n = faces.length, ring = Math.max(n, 4), deg = 360 / ring;
+  faces.forEach((f, i) => { f.style.transform = `rotateY(${deg * i}deg) translateZ(var(--half,600px))`; });
+  const ro = new ResizeObserver(() => stage.style.setProperty('--half', stage.clientWidth / 2 / Math.tan(Math.PI / ring) + 'px'));
+  ro.observe(stage);
+  let rot = 0, cur = 0;
+  const go = (to, i, anim) => {
+    rot = to; cur = i;
+    if (!anim) cube.style.transition = 'none';
+    cube.style.setProperty('--rot', rot + 'deg');
+    faces.forEach((f, j) => f.classList.toggle('front', j === i));
+    if (!anim) requestAnimationFrame(() => requestAnimationFrame(() => cube.style.transition = ''));
+  };
+  return {
+    get index() { return cur; },
+    turn(i, anim = true) {
+      let to = -deg * i;
+      if (n >= 4) to += Math.round((rot - to) / 360) * 360;
+      go(to, i, anim);
+    },
+    step(d, anim = true) { go(rot - deg * d, ((cur + d) % n + n) % n, anim); },
+    dispose: () => ro.disconnect(),
+  };
+}
+
+const EC_CATALOG = [
+  ['指数', [
+    { s: 'stock', m: 'cn', c: 'sh000001', n: '上证指数' }, { s: 'stock', m: 'cn', c: 'sz399001', n: '深证成指' },
+    { s: 'stock', m: 'cn', c: 'sz399006', n: '创业板指' }, { s: 'stock', m: 'cn', c: 'sh000300', n: '沪深300' },
+    { s: 'stock', m: 'hk', c: 'hkHSI', n: '恒生指数' }, { s: 'stock', m: 'us', c: 'us.IXIC', n: '纳斯达克' },
+    { s: 'stock', m: 'us', c: 'us.DJI', n: '道琼斯' }, { s: 'stock', m: 'us', c: 'us.INX', n: '标普500' },
+  ]],
+  ['贵金属', [
+    { s: 'sina', c: 'hf_XAU', n: '黄金', u: '伦敦金 · 美元/盎司' }, { s: 'sina', c: 'gds_AU9999', n: '上海金', u: 'Au99.99 · 元/克' },
+    { s: 'sina', c: 'nf_AU0', n: '黄金连续', u: '沪金 AU0 · 元/克' },
+    { s: 'sina', c: 'hf_GC', n: '纽约黄金', u: 'COMEX · 美元/盎司' }, { s: 'sina', c: 'hf_XAG', n: '白银', u: '伦敦银 · 美元/盎司' },
+  ]],
+  ['能源', [
+    { s: 'oil', g: '92', n: '92汽油', u: '元/升' }, { s: 'oil', g: '95', n: '95汽油', u: '元/升' },
+    { s: 'oil', g: '98', n: '98汽油', u: '元/升' }, { s: 'oil', g: '0', n: '0#柴油', u: '元/升' },
+    { s: 'sina', c: 'hf_CL', n: 'WTI原油', u: '美元/桶' }, { s: 'sina', c: 'hf_OIL', n: '布伦特原油', u: '美元/桶' },
+    { s: 'sina', c: 'hf_NG', n: '天然气', u: 'NYMEX · 美元/百万英热' },
+  ]],
+  ['外汇', [
+    { s: 'sina', c: 'fx_susdcny', n: '美元/人民币', u: '在岸' }, { s: 'sina', c: 'DINIW', n: '美元指数' },
+    { s: 'sina', c: 'fx_seurusd', n: '欧元/美元' }, { s: 'sina', c: 'fx_susdjpy', n: '美元/日元' },
+  ]],
+  ['其他', [
+    { s: 'sina', c: 'hf_HG', n: '铜', u: 'COMEX · 美分/磅' }, { s: 'stock', m: 'crypto', c: 'BTCUSDT', n: '比特币', u: 'USDT' },
+  ]],
+];
+const EC_PROVS = ['北京', '天津', '上海', '重庆', '河北', '山西', '内蒙古', '辽宁', '吉林', '黑龙江', '江苏', '浙江', '安徽', '福建', '江西', '山东',
+  '河南', '湖北', '湖南', '广东', '广西', '海南', '四川', '贵州', '云南', '西藏', '陕西', '甘肃', '青海', '宁夏', '新疆'];
+const EC_PROV_SLUG = { 北京: 'beijing', 上海: 'shanghai', 天津: 'tianjin', 重庆: 'chongqing', 河北: 'hebei', 山西: 'shanxi', 内蒙古: 'neimenggu',
+  辽宁: 'liaoning', 吉林: 'jilin', 黑龙江: 'heilongjiang', 江苏: 'jiangsu', 浙江: 'zhejiang', 安徽: 'anhui', 福建: 'fujian', 江西: 'jiangxi',
+  山东: 'shandong', 河南: 'henan', 湖北: 'hubei', 湖南: 'hunan', 广东: 'guangdong', 广西: 'guangxi', 海南: 'hainan', 四川: 'sichuan',
+  贵州: 'guizhou', 云南: 'yunnan', 西藏: 'xizang', 陕西: 'shanxi-3', 甘肃: 'gansu', 青海: 'qinghai', 宁夏: 'ningxia', 新疆: 'xinjiang' };
+const ecFind = (s, c, g) => EC_CATALOG.flatMap(x => x[1]).find(x => x.s === s && (s === 'oil' ? x.g === g : x.c === c));
+const EC_DEFAULT = [ecFind('stock', 'sh000001'), ecFind('stock', 'us.IXIC'), ecFind('sina', 'hf_XAU'), ecFind('oil', null, '92'),
+  ecFind('sina', 'fx_susdcny'), ecFind('sina', 'hf_CL')];
+const EC_THEMES = [['heat', '热力'], ['ink', '墨黑'], ['paper', '纸白'], ['glass', '玻璃']];
+const EC_COLS = [[0, '自动'], [1, '1'], [2, '2'], [3, '3'], [4, '4']];
+const ecId = it => it.s === 'oil' ? `oil:${it.c}:${it.g}` : `${it.s}:${it.c}`;
+// 同一个指标（不看省份）：添加页里判断「已添加」用
+const ecSame = (a, b) => a.s === b.s && (a.s === 'oil' ? a.g === b.g : a.c === b.c);
+const ecDec = (it, p) => it.s === 'stock' ? skDec(it.m, Math.abs(p)) : /^fx_/.test(it.c) ? 4 : 2;
+const ecPrice = (it, p) => p == null ? '--' : p.toLocaleString('en-US', { minimumFractionDigits: ecDec(it, p), maximumFractionDigits: ecDec(it, p) });
+const ecUnit = it => it.s === 'oil' ? `${(config.econProv || {}).name || ''} · 元/升` : it.u || (it.s === 'stock' ? skCode(it) : '');
+// 详情页走势的周期：股票同股票模块；新浪的期货 / 外汇有 30 分钟、1 小时、日周月，美元指数只有日线；
+// 油价是历次调价（98# 没有历史）；上海金没有走势
+const EC_TF_SINA = [['30m', '30分钟'], ['1h', '1小时'], ['1d', '日K'], ['1w', '周K'], ['1M', '月K']];
+const EC_TF_OIL = [['1y', '近一年'], ['all', '2009 年至今'], ['adj', '每次调价']];
+const ecKind = it => it.s === 'stock' ? it.m : it.s === 'oil' ? 'oil' : it.s !== 'sina' ? '' : /^(nf|hf|fx)_/.test(it.c) ? it.c.slice(0, 2) : it.c === 'DINIW' ? 'DINIW' : '';
+const ecTfs = it => it.s === 'stock' ? SK_TF[it.m] : it.s === 'oil' ? (it.g === '98' ? [] : EC_TF_OIL)
+  : ['nf', 'hf', 'fx'].includes(ecKind(it)) ? EC_TF_SINA : ecKind(it) === 'DINIW' ? EC_TF_SINA.slice(2) : [];
+
+async function ecInit() {
+  if (!config.econProv) {
+    config.econProv = (await desk.econProvince().catch(() => null)) || { name: '北京', c: 'beijing' };
+    saveSoon(['econProv']);
+  }
+  if (!config.econWatch) {
+    config.econWatch = EC_DEFAULT.map(x => x.s === 'oil' ? { ...x, c: config.econProv.c } : { ...x });
+    saveSoon(['econWatch']);
+  }
+}
+
+function mountEcon(body) {
+  let alive = true, view = 'main', cur = null, tf = null, chart = null;
+  const quotes = new Map();   // id → 行情
+
+  // 列数 / 主题 / 添加 的工具条挂在模块外面（modCfg），只在编辑态显示，不占模块大小
+  body.innerHTML = `<div class="stage"><div class="cube">
+    <div class="face f-main front"></div><div class="face f-add edit-live"></div><div class="face f-detail"></div></div></div>`;
+  const { el: cfg, place: placeCfg, dispose: disposeCfg } = modCfg(body);
+  const stage = $('.stage', body), cube = $('.cube', body);
+  const fMain = $('.f-main', body), fAdd = $('.f-add', body), fDet = $('.f-detail', body);
+  const setHalf = () => stage.style.setProperty('--half', stage.clientWidth / 2 + 'px');
+  const ro = new ResizeObserver(setHalf);
+  ro.observe(stage); setHalf();
+  // 添加页在右侧面（向左转 -90°），详情在左侧面（向右转 +90°）
+  const rotate = v => {
+    view = v;
+    cube.style.setProperty('--rot', v === 'add' ? '-90deg' : v === 'detail' ? '90deg' : '0deg');
+    fMain.classList.toggle('front', v === 'main');
+    fAdd.classList.toggle('front', v === 'add');
+    fDet.classList.toggle('front', v === 'detail');
+  };
+
+  /* 详情页展开：先往下拉高到够放走势图（下面放不下就往上挪），再左右加宽到 高 × 1.6（最多屏宽 60%，
+   * 模块在右半屏往左长、左半屏往右长），每步 0.32s，都够了才转过去。只改元素样式，不动保存的布局。
+   * 动画期间立方体转动过渡关掉（--half 在变，面会错位） */
+  const modEl = body.parentNode, STEP = 320;
+  let grown = null, growTimers = [];
+  const later = (fn, ms) => growTimers.push(setTimeout(fn, ms));
+  const stopTimers = () => { growTimers.forEach(clearTimeout); growTimers = []; };
+  const resizing = on => { stage.classList.toggle('resizing', on); modEl.classList.toggle('sk-resize', on); };
+  const grow = () => {   // 返回要等多少毫秒再转
+    const p = config.layout && config.layout.econ;
+    if (!p || grown) return 0;
+    const W = innerWidth, H = innerHeight;
+    const x = p.x / 100 * W, y = p.y / 100 * H, w = p.w / 100 * W, h = p.h / 100 * H;
+    const nh = Math.max(Math.min(Math.max(h, 440), H - 16), h), nw = Math.max(Math.min(Math.max(w, nh * 1.6), W * 0.6), w);
+    const tall = nh > h + 20, wide = nw > w + 20;
+    if (!tall && !wide) return 0;
+    stopTimers();
+    grown = { tall, wide };
+    resizing(true);
+    modEl.style.zIndex = 20;
+    let t = 0;
+    if (tall) { Object.assign(modEl.style, { top: clamp(y, 8, H - nh - 8) / H * 100 + '%', height: nh / H * 100 + '%' }); t += STEP; }
+    if (wide) {
+      const nx = clamp(x + w / 2 > W / 2 ? x + w - nw : x, 8, W - nw - 8);
+      later(() => Object.assign(modEl.style, { left: nx / W * 100 + '%', width: nw / W * 100 + '%' }), t);
+      t += STEP;
+    }
+    later(() => resizing(false), t);
+    return t;
+  };
+  // 收回：先收窄再缩矮（跟展开反着来）；now = 立刻还原不要动画（进编辑态）
+  const shrink = now => {
+    const p = config.layout && config.layout.econ;
+    if (!grown || !p) return;
+    const g = grown;
+    grown = null;
+    stopTimers();
+    if (now) { place(modEl, p); modEl.style.zIndex = ''; resizing(false); return; }
+    resizing(true);
+    let t = 0;
+    if (g.wide) { Object.assign(modEl.style, { left: p.x + '%', width: p.w + '%' }); t += STEP; }
+    if (g.tall) { later(() => Object.assign(modEl.style, { top: p.y + '%', height: p.h + '%' }), t); t += STEP; }
+    later(() => { resizing(false); modEl.style.zIndex = ''; }, t);
+  };
+  /* 全屏：同股票模块，详情页右下角按钮，从当前位置动画铺满整个窗口；再点 / Esc / 返回 还原 */
+  let full = false, fullPrev = null, fullTimer = null;
+  const setFull = on => {
+    if (on === full) return;
+    full = on;
+    stage.classList.add('resizing');
+    modEl.classList.add('sk-zoom');
+    modEl.classList.toggle('sk-full', on);
+    const btn = $('.sk-fs', fDet);
+    if (btn) { btn.title = on ? '退出全屏（Esc）' : '全屏'; $('em', btn).textContent = on ? '退出全屏' : '全屏'; }
+    if (chart) chart.setBig(on);
+    if (on) {
+      const st = modEl.style;
+      fullPrev = { left: st.left, top: st.top, width: st.width, height: st.height, zIndex: st.zIndex };
+      Object.assign(st, { left: '0%', top: '0%', width: '100%', height: '100%', zIndex: 40 });
+    } else if (fullPrev) Object.assign(modEl.style, fullPrev);
+    clearTimeout(fullTimer);
+    fullTimer = setTimeout(() => { stage.classList.remove('resizing'); modEl.classList.remove('sk-zoom'); }, 460);
+  };
+  const turn = v => {
+    const from = view;
+    if (full && v !== 'detail') { setFull(false); setTimeout(() => { if (alive && !full) turn(v); }, 460); return; }
+    if (v === 'detail' && !document.body.classList.contains('edit')) {
+      const wait = grow();
+      if (wait) { view = v; later(() => { if (alive && view === 'detail') rotate('detail'); }, wait + 20); return; }
+    }
+    rotate(v);
+    if (from === 'detail' && v !== 'detail' && grown) later(() => { if (alive && view !== 'detail') shrink(); }, 850);
+  };
+  // 进编辑态：详情页直接还原并转回正面，免得拖动 / 缩放时按展开后的尺寸算布局
+  const editMo = new MutationObserver(() => {
+    if (!document.body.classList.contains('edit')) return;
+    if (full) {
+      full = false; clearTimeout(fullTimer);
+      modEl.classList.remove('sk-full', 'sk-zoom'); stage.classList.remove('resizing');
+      if (chart) chart.setBig(false);
+      if (fullPrev) Object.assign(modEl.style, fullPrev);
+    }
+    shrink(true);
+    if (view === 'detail') rotate('main');
+  });
+  editMo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+
+  /* ---------- 正面：小方块网格，列数可选（自动 = 按模块宽度排），按住拖动换位置 ---------- */
+  let dragging = null;
+  const renderMain = () => {
+    if (dragging) return;   // 拖动中不重建 DOM，松手后会重画
+    const list = config.econWatch || [];
+    const theme = config.econTheme || 'heat', cols = config.econCols || 0;
+    body.dataset.theme = theme;
+    const keep = $('.ec-grid', fMain) ? $('.ec-grid', fMain).scrollTop : 0;
+    const seg = (key, opts, cur) => `<div class="ec-seg" data-key="${key}">${opts.map(([v, n]) => `<i data-v="${v}" class="${v === cur ? 'on' : ''}">${n}</i>`).join('')}</div>`;
+    cfg.innerHTML = `<span>列数</span>${seg('econCols', EC_COLS, cols)}<span>主题</span>${seg('econTheme', EC_THEMES, theme)}
+      <span class="plus">＋ 添加指标</span>`;
+    placeCfg();
+    fMain.innerHTML = `
+      <div class="ec-grid" style="grid-template-columns:${cols ? `repeat(${cols},minmax(0,1fr))` : 'repeat(auto-fill,minmax(140px,1fr))'}">${list.length ? list.map((it, k) => {
+        const q = quotes.get(ecId(it));
+        const pct = q && !q.noPrev ? q.pct : null, cls = pct == null ? 'flat' : skCls(pct);
+        const tip = !q ? '' : it.s === 'oil' ? `${q.sub || ''}${q.noPrev ? '（涨跌幅要等看到一次调价后才有）' : ''}` : `${q.name}${q.time ? ' · ' + q.time : ''}`;
+        return `<div class="ec-tile ${cls}" data-k="${k}" style="--i:${pct == null ? 0 : Math.min(Math.abs(pct) / 3, 1).toFixed(2)}" title="${esc(tip)}">
+          <div class="top"><b class="nm">${esc(it.n || (q && q.name) || '')}</b><span class="pc">${pct == null ? '--' : skPct(pct)}</span></div>
+          <div class="px">${q ? ecPrice(it, q.price) : '--'}</div>
+          <small>${esc(ecUnit(it) + (it.s === 'oil' && q && q.time ? ' · ' + q.time : ''))}</small>
+          <div class="del" title="移除">✕</div></div>`;
+      }).join('') : '<div class="empty">还没有指标。长按桌面进入编辑态，点模块旁的「＋ 添加指标」</div>'}</div>`;
+    const grid = $('.ec-grid', fMain);
+    grid.scrollTop = keep;
+    $('.plus', cfg).onclick = openAdd;
+    cfg.querySelectorAll('.ec-seg i').forEach(i => i.onclick = () => {
+      const key = i.parentNode.dataset.key;
+      config[key] = key === 'econCols' ? +i.dataset.v : i.dataset.v; saveSoon([key]);
+      renderMain();
+    });
+    fMain.querySelectorAll('.ec-tile .del').forEach(d => d.onclick = () => {
+      const it = config.econWatch[+d.closest('.ec-tile').dataset.k];
+      config.econWatch = config.econWatch.filter(x => x !== it); saveSoon(['econWatch']);
+      renderMain();
+    });
+    grid.onpointerdown = e => startDrag(e, grid);
+    // 点一下（不是拖完松手）→ 详情
+    grid.onclick = e => {
+      const t = e.target.closest('.ec-tile');
+      if (!t || e.target.closest('.del') || Date.now() - dragEnd < 300 || document.body.classList.contains('edit')) return;
+      const it = config.econWatch[+t.dataset.k];
+      if (it) openDetail(it);
+    };
+  };
+  let dragEnd = 0;
+
+  // 拖动：被拖的方块跟着鼠标走，经过别的方块就把它插到那个位置，其余方块用 FLIP 动画滑过去
+  const startDrag = (e, grid) => {
+    const t = e.target.closest('.ec-tile');
+    if (!t || e.button !== 0 || e.target.closest('.del')) return;
+    const r0 = t.getBoundingClientRect(), gx = e.clientX - r0.left, gy = e.clientY - r0.top;
+    let started = false;
+    const flip = change => {
+      const others = [...grid.querySelectorAll('.ec-tile')].filter(x => x !== t);
+      const before = new Map(others.map(x => [x, x.getBoundingClientRect()]));
+      change();
+      others.forEach(x => {
+        const a = before.get(x), b = x.getBoundingClientRect();
+        if (a.left === b.left && a.top === b.top) return;
+        x.style.transition = 'none';
+        x.style.transform = `translate(${a.left - b.left}px,${a.top - b.top}px)`;
+        void x.offsetWidth;
+        x.style.transition = 'transform .22s ease';
+        x.style.transform = '';
+        x.dataset.anim = Date.now();
+      });
+    };
+    const follow = ev => {
+      t.style.transform = 'none';
+      const r = t.getBoundingClientRect();
+      t.style.transform = `translate(${ev.clientX - gx - r.left}px,${ev.clientY - gy - r.top}px) scale(1.05)`;
+    };
+    const move = ev => {
+      if (!started) {
+        if (Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < 6) return;
+        started = true; dragging = t; t.classList.add('dragging');
+      }
+      const over = [...grid.querySelectorAll('.ec-tile')].find(x => {
+        if (x === t || Date.now() - (+x.dataset.anim || 0) < 220) return false;   // 正在滑动的不算，免得来回抖
+        const r = x.getBoundingClientRect();
+        return ev.clientX > r.left && ev.clientX < r.right && ev.clientY > r.top && ev.clientY < r.bottom;
+      });
+      if (over) flip(() => {
+        const tiles = [...grid.querySelectorAll('.ec-tile')];
+        grid.insertBefore(t, tiles.indexOf(t) < tiles.indexOf(over) ? over.nextSibling : over);
+      });
+      follow(ev);
+    };
+    const up = () => {
+      removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up);
+      if (!started) return;
+      const order = [...grid.querySelectorAll('.ec-tile')].map(x => config.econWatch[+x.dataset.k]);
+      config.econWatch = order; saveSoon(['econWatch']);
+      dragging = null; dragEnd = Date.now();
+      renderMain();
+    };
+    addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up);
+  };
+
+  const load = async () => {
+    const list = config.econWatch || [];
+    try {
+      const qs = await desk.econQuotes(list.map(({ s, c, m, g }) => ({ s, c, m, g })), config.econOil || {});
+      if (!alive) return;
+      qs.forEach(q => quotes.set(q.id, q));
+      // 记油价：价格变了就把旧价存成「调价前」
+      let oilChanged = false;
+      const oil = { ...(config.econOil || {}) };
+      qs.filter(q => q.id.startsWith('oil:')).forEach(q => {
+        const last = oil[q.id];
+        if (!last) { oil[q.id] = { p: q.price, prev: null }; oilChanged = true; }
+        else if (last.p !== q.price) { oil[q.id] = { p: q.price, prev: last.p }; oilChanged = true; }
+      });
+      if (oilChanged) { config.econOil = oil; saveSoon(['econOil']); }
+    } catch {}   // 取不到就保留上一次的数
+    if (alive && view !== 'add') renderMain();
+    if (alive && view === 'detail' && cur) renderDetailHead();
+  };
+
+  /* ---------- 左侧面：详情 + 走势 ---------- */
+  const ecReq = it => ({ s: it.s, c: it.c, m: it.m, g: it.g });
+  const openDetail = it => {
+    cur = it;
+    const tfs = ecTfs(it), kind = ecKind(it);
+    tf = tfs.some(t => t[0] === (config.ecTf || {})[kind]) ? config.ecTf[kind] : tfs.some(t => t[0] === '1d') ? '1d' : tfs.length ? tfs[0][0] : null;
+    fDet.innerHTML = `
+      <div class="sk-dhead"><span class="back" title="返回（Esc）">‹</span><div class="hd"></div></div>
+      <div class="sk-stats"></div>
+      <div class="sk-tfs">${tfs.map(([k, n]) => `<i data-v="${k}">${n}</i>`).join('')}</div>
+      <div class="sk-chart"></div>
+      <span class="sk-fs" title="全屏"><svg viewBox="0 0 24 24"><g class="in"><path d="M14 3h7v7M21 3l-7 7M10 21H3v-7M3 21l7-7"/></g><g class="out"><path d="M20 10h-6V4M14 10l7-7M4 14h6v6M10 14l-7 7"/></g></svg><em>全屏</em></span>`;
+    $('.back', fDet).onclick = () => turn('main');
+    $('.sk-fs', fDet).onclick = () => setFull(!full);
+    if (chart) chart.destroy();
+    chart = createStockChart($('.sk-chart', fDet), before => desk.econKline(ecReq(cur), tf, before));
+    fDet.querySelectorAll('.sk-tfs i').forEach(i => i.onclick = () => {
+      if (tf === i.dataset.v) return;
+      tf = i.dataset.v;
+      config.ecTf = { ...(config.ecTf || {}), [kind]: tf }; saveSoon(['ecTf']);
+      markTf(); loadKline(false);
+    });
+    markTf();
+    renderDetailHead();
+    if (tf) { chart.clear('加载中…'); loadKline(false); }
+    else chart.clear(it.s === 'oil' ? '98#汽油没有历史调价数据，只有现价' : '这个指标暂无走势数据');
+    turn('detail');
+  };
+  const markTf = () => fDet.querySelectorAll('.sk-tfs i').forEach(i => i.classList.toggle('on', i.dataset.v === tf));
+
+  const renderDetailHead = () => {
+    const it = cur, q = quotes.get(ecId(it)), noPct = !q || q.noPrev;
+    const cls = noPct ? '' : skCls(q.pct), P = v => ecPrice(it, v);
+    $('.hd', fDet).innerHTML = `
+      <div class="nm"><b>${esc(it.n || (q && q.name) || '')}</b><small>${esc(ecUnit(it))}${q && q.time ? ' · ' + esc(q.time) : ''}</small></div>
+      <div class="px ${cls}"><b>${q ? P(q.price) : '--'}</b>
+        <span>${noPct ? '' : (q.chg > 0 ? '+' : '') + P(q.chg) + '&nbsp;&nbsp;' + skPct(q.pct)}</span></div>`;
+    const s = (k, v) => v == null || v === '' ? '' : `<div><span>${k}</span><b>${v}</b></div>`;
+    $('.sk-stats', fDet).innerHTML = !q ? '' : it.s === 'oil'
+      ? s('调价', esc(q.time || '--')) + s('预计', esc((q.sub || '').split(' · ')[1] || '--')) + s('调前价', q.prev ? P(q.prev) : '--')
+      : [s('最高', q.high && P(q.high)), s('最低', q.low && P(q.low)), s('今开', q.open && P(q.open)),
+        s(ecKind(it) === 'nf' ? '昨结算' : '昨收', q.prev && P(q.prev)),
+        s('振幅', q.prev && q.high && q.low ? ((q.high - q.low) / q.prev * 100).toFixed(2) + '%' : null)].join('');
+  };
+
+  let kseq = 0;
+  const loadKline = async keepView => {
+    const my = ++kseq, it = cur, t = tf;
+    if (!t) return;
+    try {
+      const d = await desk.econKline(ecReq(it), t);
+      if (!alive || my !== kseq || cur !== it || tf !== t) return;
+      const q = quotes.get(ecId(it)), last = d.bars[d.bars.length - 1];
+      const p = last ? last.c : q ? q.price : 1;
+      chart.set(d, { dec: ecDec(it, p), prev: it.s === 'oil' ? null : q && q.prev, session: it.s === 'stock' ? SK_SESSION[it.m] : 0,
+        volUnit: it.m === 'cn' ? '手' : '', empty: t === 'min' ? '今天还没有分时数据（未开盘 / 休市）' : '暂无数据' }, keepView);
+    } catch (e) {
+      if (alive && my === kseq && !keepView) chart.clear('走势获取失败：' + String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
+    }
+  };
+
+  /* ---------- 右侧面：添加 ---------- */
+  const openAdd = () => {
+    const prov = (config.econProv || {}).name || '北京';
+    fAdd.innerHTML = `
+      <div class="sk-shead"><span class="back">‹ 返回</span><span class="title">添加指标</span><span></span></div>
+      <div class="wx-search"><span class="ic">🔍</span><input placeholder="搜索指标，或股票 / 指数 / 币的名称代码"></div>
+      <div class="sk-results"></div>`;
+    const back = () => { turn('main'); renderMain(); };
+    $('.back', fAdd).onclick = back;
+    const inp = $('input', fAdd), res = $('.sk-results', fAdd);
+    const has = it => (config.econWatch || []).some(x => ecSame(x, it));
+    const add = it => {
+      if (!has(it)) {
+        const item = { ...it };
+        if (item.s === 'oil') item.c = config.econProv.c;
+        config.econWatch = [...(config.econWatch || []), item];
+        saveSoon(['econWatch']);
+        load();
+      }
+      back();
+      const tiles = fMain.querySelectorAll('.ec-tile');
+      const k = config.econWatch.findIndex(x => ecSame(x, it)), el = tiles[k];
+      if (el) { el.scrollIntoView({ block: 'nearest' }); el.classList.add('fresh'); }
+    };
+    let shown = [];
+    const row = (it, k, extra = '') => `<div class="sk-res ec-res ${has(it) ? 'added' : ''}" data-k="${k}">
+      <div class="nm"><b>${esc(it.n)}</b><small>${esc(extra || ecUnit(it))}</small></div><div class="st">${has(it) ? '✓' : '＋'}</div></div>`;
+    const bind = () => res.querySelectorAll('.ec-res').forEach(r => r.onclick = () => add(shown[+r.dataset.k]));
+    const showCatalog = () => {
+      shown = [];
+      res.innerHTML = EC_CATALOG.map(([g, items]) => `<div class="hint">${g}${g === '能源' ? `
+        <select class="ec-prov" title="国内油价按省份">${EC_PROVS.map(p => `<option ${p === prov ? 'selected' : ''}>${p}</option>`).join('')}</select>` : ''}</div>`
+        + items.map(it => row(it, shown.push(it) - 1)).join('')).join('');
+      bind();
+      // 换省份：已添加的油价一起换过去
+      $('.ec-prov', res).onchange = e => {
+        const name = e.target.value;
+        config.econProv = { name, c: EC_PROV_SLUG[name] };
+        config.econWatch = (config.econWatch || []).map(x => x.s === 'oil' ? { ...x, c: config.econProv.c } : x);
+        saveSoon(['econProv', 'econWatch']);
+        load();
+        openAdd();
+      };
+    };
+    showCatalog();
+    let timer = null, qn = 0;
+    inp.oninput = () => {
+      clearTimeout(timer);
+      const v = inp.value.trim();
+      if (!v) { qn++; return showCatalog(); }
+      const lv = v.toLowerCase();
+      const local = EC_CATALOG.flatMap(x => x[1]).filter(it => `${it.n} ${it.u || ''} ${it.c || ''}`.toLowerCase().includes(lv));
+      const draw = (stocks, hint) => {
+        shown = [...local];
+        res.innerHTML = local.map((it, k) => row(it, k)).join('')
+          + stocks.map(q => row({ s: 'stock', m: q.m, c: q.c, n: q.name }, shown.push({ s: 'stock', m: q.m, c: q.c, n: q.name }) - 1,
+            `${SK_MKT[q.m]} ${skCode(q)} · ${skPrice(q.m, q.price)}  ${skPct(q.pct)}`)).join('')
+          + (hint ? `<div class="hint">${hint}</div>` : '');
+        bind();
+      };
+      draw([], '搜索股票 / 指数 / 币…');
+      timer = setTimeout(async () => {
+        const my = ++qn;
+        let list = [];
+        try { list = await desk.stockSearch(v); } catch { if (my === qn) draw([], '股票搜索失败，检查网络'); return; }
+        if (my !== qn) return;
+        draw(list, !local.length && !list.length ? '没找到' : '');
+      }, 300);
+    };
+    inp.onkeydown = e => {
+      if (e.key === 'Escape') back();
+      if (e.key === 'Enter') { const first = res.querySelector('.ec-res'); if (first) first.click(); }
+    };
+    turn('add');
+    setTimeout(() => inp.focus(), 450);
+  };
+
+  // Esc 从详情页返回（全屏时先退出全屏）
+  const onKey = e => { if (e.key === 'Escape' && view === 'detail' && !document.body.classList.contains('edit')) full ? setFull(false) : turn('main'); };
+  addEventListener('keydown', onKey);
+
+  cubeWheel(body, () => view === 'main' ? $('.ec-grid', fMain) : view === 'add' ? $('.sk-results', fAdd) : null);
+  renderMain();
+  ecInit().then(() => { if (alive) { renderMain(); load(); } });
+  // 行情 30 秒刷新；详情页的走势：分钟级跟着刷，日线以上 2 分钟一次
+  let tick = 0;
+  const timer = setInterval(() => {
+    tick++;
+    load();
+    if (view === 'detail' && cur && (['min', '1m', '30m', '1h'].includes(tf) || tick % 4 === 0)) loadKline(true);
+  }, 30 * 1000);
+  return () => {
+    alive = false; clearInterval(timer); clearTimeout(fullTimer); stopTimers(); ro.disconnect(); editMo.disconnect(); disposeCfg();
+    removeEventListener('keydown', onKey); if (chart) chart.destroy();
+  };
+}
+
+/* ===================== 新闻 =====================
+ * 不分类：财经快讯（市场 / 国际 / 国内）全部放一起，最上面是这段时间的热搜前 5（可在设置里关掉）。
+ * 设置（编辑态，模块外的设置条）：config.newsTheme 主题、config.newsHot 是否显示热搜 */
+const NW_THEMES = [['glass', '玻璃'], ['dark', '深色'], ['ink', '墨黑'], ['paper', '报纸']];
+const NW_HOT = [['1', '显示'], ['0', '隐藏']];
+const NW_RANGES = [['today', '今日'], ['d1', '昨日'], ['d2', '前日'], ['week', '近一周'], ['month', '近一月']];
+const nwHm = t => { const d = new Date(t); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+const nwMd = t => { const d = new Date(t); return `${d.getMonth() + 1}/${d.getDate()}`; };
+const nwHeat = v => v >= 1e8 ? (v / 1e8).toFixed(1) + '亿' : v >= 1e4 ? Math.round(v / 1e4) + '万' : String(v);
+
+function mountNews(body) {
+  let alive = true, retry = null;
+  const cache = {};   // range → 接口返回
+  const open = new Set();   // 展开了摘要的条目（按链接记）
+  const range = () => { const v = (config.tabs || {}).newsRange; return NW_RANGES.some(r => r[0] === v) ? v : 'today'; };
+  const theme = () => NW_THEMES.some(t => t[0] === config.newsTheme) ? config.newsTheme : 'glass';
+  const showHot = () => config.newsHot !== false;
+
+  // 五个时间段是一个五面棱柱，切换时转过去；每面有自己的列表，滚动位置互不影响
+  body.innerHTML = `<div class="nw-main">
+    <div class="sk-head"><span class="title">新闻</span><span class="time"></span></div>
+    <div class="nw-range">${NW_RANGES.map(([v, n]) => `<i data-r="${v}">${n}</i>`).join('')}</div>
+    <div class="stage nw-stage"><div class="cube">${NW_RANGES.map(([v]) => `<div class="face nw-face" data-r="${v}"><ul class="list news"></ul></div>`).join('')}</div></div></div>`;
+  const main = $('.nw-main', body);
+  const faces = [...body.querySelectorAll('.nw-face')];
+  const spin = spinner($('.nw-stage', body), faces);
+  const { el: cfg, place: placeCfg, dispose: disposeCfg } = modCfg(body);
+
+  const renderCfg = () => {
+    const seg = (key, opts, cur) => `<div class="ec-seg" data-key="${key}">${opts.map(([v, n]) => `<i data-v="${v}" class="${v === cur ? 'on' : ''}">${n}</i>`).join('')}</div>`;
+    cfg.innerHTML = `<span>主题</span>${seg('newsTheme', NW_THEMES, theme())}<span>热搜</span>${seg('newsHot', NW_HOT, showHot() ? '1' : '0')}`;
+    cfg.querySelectorAll('.ec-seg i').forEach(i => i.onclick = () => {
+      const key = i.parentNode.dataset.key;
+      config[key] = key === 'newsHot' ? i.dataset.v === '1' : i.dataset.v; saveSoon([key]);
+      renderCfg(); render();
+    });
+    placeCfg();
+  };
+
+  const newsItem = (n, k, g) => {
+    const imp = n.w >= 5 ? '<em class="imp big">重大</em>' : n.w >= 3.5 ? '<em class="imp">重要</em>' : '';
+    const when = g === 'week' || g === 'month' ? `${nwMd(n.t)} ${nwHm(n.t)}` : nwHm(n.t);
+    const isOpen = open.has(n.url);
+    return `<li class="nw-it ${isOpen ? 'open' : ''}" data-k="${k}">
+      <div class="tt">${imp}${esc(n.title)}</div><span>${esc(n.src)} · ${when}</span>
+      ${isOpen ? `<p class="sum">${esc(n.sum)}<a class="go">原文 ↗</a></p>` : ''}</li>`;
+  };
+  const hotItem = (n, k) => {
+    const meta = [n.src, n.heat ? `热度 ${nwHeat(n.heat)}` : '', n.days ? `上榜 ${n.days} 天` : ''].filter(Boolean).join(' · ');
+    return `<li class="nw-hot" data-h="${k}"><b class="rk ${n.rank <= 3 ? 'top' : ''}">${n.rank}</b><div>${esc(n.title)}<span>${esc(meta)}</span></div></li>`;
+  };
+
+  // 画某个时间段那一面（保持它自己的滚动位置）
+  const renderFace = g => {
+    const r = cache[g], box = $('.list', faces[NW_RANGES.findIndex(x => x[0] === g)]);
+    const list = r ? r.list : [], hot = r && showHot() ? r.hot || [] : [];
+    const keep = box.scrollTop;
+    box.innerHTML = !r ? '<div class="empty">加载中…</div>' : `${
+      hot.length ? `<div class="nw-sec">热搜</div>${hot.map(hotItem).join('')}`
+        : showHot() && r.hotNote ? `<div class="nw-note">${esc(r.hotNote)}</div>` : ''}${
+      hot.length ? '<div class="nw-sec">新闻</div>' : ''}${
+      r.note ? `<div class="nw-note">${esc(r.note)}</div>` : ''}${
+      list.length ? list.map((n, k) => newsItem(n, k, g)).join('') : `<div class="empty">${g === 'today' ? '今天还没有重要新闻' : '这段时间没有记录'}</div>`}`;
+    box.scrollTop = keep;
+    box.querySelectorAll('li.nw-hot').forEach(li => li.onclick = () => desk.openUrl(hot[+li.dataset.h].url));
+    box.querySelectorAll('li.nw-it').forEach(li => li.onclick = e => {
+      const n = list[+li.dataset.k];
+      // 有摘要：点一下展开，再点「原文」才打开网页；没摘要的直接打开
+      if (!n.sum || e.target.closest('.go')) return desk.openUrl(n.url);
+      open.has(n.url) ? open.delete(n.url) : open.add(n.url);
+      renderFace(g);
+    });
+  };
+  // 头部和选中的时间段；anim = false 时直接摆到位不转
+  const show = (anim = true) => {
+    const r = cache[range()];
+    $('.time', main).textContent = r && r.updated ? nwHm(r.updated) + ' 更新' : '';
+    main.querySelectorAll('.nw-range i').forEach(i => i.classList.toggle('on', i.dataset.r === range()));
+    spin.turn(NW_RANGES.findIndex(x => x[0] === range()), anim);
+  };
+  const render = () => { body.dataset.theme = theme(); NW_RANGES.forEach(([g]) => renderFace(g)); show(false); };
+
+  main.querySelectorAll('.nw-range i').forEach(i => i.onclick = () => {
+    if (i.dataset.r === range()) return;
+    config.tabs = { ...(config.tabs || {}), newsRange: i.dataset.r }; saveSoon(['tabs']);
+    show(); load();
+  });
+
+  const load = async () => {
+    const g = range();
+    clearTimeout(retry);
+    try {
+      const r = await desk.news('all', g);
+      if (!alive) return;
+      cache[g] = r;
+      renderFace(g);
+      if (g === range()) $('.time', main).textContent = r.updated ? nwHm(r.updated) + ' 更新' : '';
+      // 后台还在补拉（第一次运行要往回翻一个月），过一会儿再要一次
+      if (r.busy) retry = setTimeout(load, 15000);
+    } catch {
+      if (!alive) return;
+      if (!cache[g]) { cache[g] = { list: [], note: '获取失败，稍后自动重试' }; renderFace(g); }
+      retry = setTimeout(load, 60000);
+    }
+  };
+
+  renderCfg();
+  render();
+  load();
+  const t = setInterval(load, 10 * 60 * 1000);
+  return () => { alive = false; clearInterval(t); clearTimeout(retry); spin.dispose(); disposeCfg(); };
+}
+
+/* ===================== 赛事 =====================
+ * 两页：英雄联盟（全部 / LPL / LCK / 国际赛 = S赛·MSI·First Stand）、NBA，切换时像立方体一样转过去（英雄联盟里的联赛切换是内层立方体）。
+ * 按日期分组，打开时定位到今天，头部「今日」随时定位回来。
+ * 英雄联盟点整行去看（直播中 / 未开始 → 直播间，已结束 → 回放）；NBA 每场两个按钮：比赛 / 集锦。
+ * 数据和观看链接都在主进程拼（src/sports.js）。
+ * 设置（编辑态，模块外的设置条）：config.sportsTheme 主题、config.sportsLolSrc（bili / official）、config.sportsNbaSrc（cn / intl） */
+const SP_TABS = [['lol', '英雄联盟'], ['nba', 'NBA']];
+const SP_LOL_LG = [['all', '全部'], ['lpl', 'LPL'], ['lck', 'LCK'], ['intl', 'S赛 / 国际']];
+const SP_THEMES = [['glass', '玻璃'], ['dark', '深色']];
+const SP_LOL_SRC = [['bili', 'B站'], ['official', '官网']];
+const SP_NBA_SRC = [['cn', '国内'], ['intl', '海外']];
+const SP_WEEK = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+const spDay = t => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
+const spDayName = t => {
+  const d = new Date(t), diff = Math.round((spDay(t) - spDay(Date.now())) / 864e5);
+  const rel = { '-2': '前天', '-1': '昨天', 0: '今天', 1: '明天', 2: '后天' }[diff];
+  return `${rel ? rel + ' · ' : ''}${d.getMonth() + 1}月${d.getDate()}日 ${SP_WEEK[d.getDay()]}`;
+};
+const spPick = (v, opts, def) => opts.some(o => o[0] === v) ? v : def;
+
+function mountSports(body) {
+  let alive = true;
+  const cache = {};            // 'lol' / 'nba' → 接口返回
+  const scrolled = new Set();  // 已经自动定位过「今天」的面
+  const tab = () => spPick((config.tabs || {}).sports, SP_TABS, 'lol');
+  const lg = () => spPick((config.tabs || {}).sportsLg, SP_LOL_LG, 'all');
+  const theme = () => spPick(config.sportsTheme, SP_THEMES, 'glass');
+  const src = t => t === 'lol' ? spPick(config.sportsLolSrc, SP_LOL_SRC, 'bili') : spPick(config.sportsNbaSrc, SP_NBA_SRC, 'cn');
+  const setTab = patch => { config.tabs = { ...(config.tabs || {}), ...patch }; saveSoon(['tabs']); };
+
+  // 两层立方体：外层 英雄联盟 / NBA 两个面；英雄联盟面里再套一个四面的立方体（全部 / LPL / LCK / 国际）。
+  // 每个列表面有自己的 <ul>，切换只转立方体，各面的滚动位置互不影响
+  const list = k => `<div class="face sp-face" data-f="${k}"><ul class="list sp-list"></ul></div>`;
+  body.innerHTML = `<div class="sp-main">
+    <div class="sk-head"><span class="title">赛事</span><span class="time"></span><span class="sp-today" title="定位到今天的比赛">今日</span></div>
+    <div class="nw-range">${SP_TABS.map(([v, n]) => `<i data-t="${v}">${n}</i>`).join('')}</div>
+    <div class="stage sp-outer"><div class="cube">
+      <div class="face sp-face" data-f="lol">
+        <div class="sp-lg">${SP_LOL_LG.map(([v, n]) => `<i data-l="${v}">${n}</i>`).join('')}</div>
+        <div class="stage sp-inner"><div class="cube">${SP_LOL_LG.map(([v]) => list('lol:' + v)).join('')}</div></div>
+      </div>
+      ${list('nba')}
+    </div></div></div>`;
+  const main = $('.sp-main', body);
+  const outer = $('.sp-outer', body), inner = $('.sp-inner', body);
+  const face = k => $(`.sp-face[data-f="${k}"]`, body);
+  const curFace = () => tab() === 'lol' ? 'lol:' + lg() : 'nba';
+  const { el: cfg, place: placeCfg, dispose: disposeCfg } = modCfg(body);
+
+  // 外层两面；内层四面是完整立方体，走最近的方向转（从「全部」到「国际」往回转一格，不转三格）
+  const spinOuter = spinner(outer, [face('lol'), face('nba')]);
+  const spinInner = spinner(inner, SP_LOL_LG.map(([v]) => face('lol:' + v)));
+  const show = (anim = true) => {
+    spinOuter.turn(SP_TABS.findIndex(t => t[0] === tab()), anim);
+    spinInner.turn(SP_LOL_LG.findIndex(t => t[0] === lg()), anim);
+    main.querySelectorAll('.nw-range i').forEach(i => i.classList.toggle('on', i.dataset.t === tab()));
+    main.querySelectorAll('.sp-lg i').forEach(i => i.classList.toggle('on', i.dataset.l === lg()));
+    head();
+  };
+
+  const renderCfg = () => {
+    const seg = (key, opts, cur) => `<div class="ec-seg" data-key="${key}">${opts.map(([v, n]) => `<i data-v="${v}" class="${v === cur ? 'on' : ''}">${n}</i>`).join('')}</div>`;
+    cfg.innerHTML = `<span>主题</span>${seg('sportsTheme', SP_THEMES, theme())}
+      <span>英雄联盟观看</span>${seg('sportsLolSrc', SP_LOL_SRC, src('lol'))}
+      <span>NBA 观看</span>${seg('sportsNbaSrc', SP_NBA_SRC, src('nba'))}`;
+    cfg.querySelectorAll('.ec-seg i').forEach(i => i.onclick = () => {
+      const key = i.parentNode.dataset.key;
+      config[key] = i.dataset.v; saveSoon([key]);
+      renderCfg(); body.dataset.theme = theme();
+      if (key !== 'sportsTheme') load(key === 'sportsLolSrc' ? 'lol' : 'nba');   // 换了观看源，链接要重新拼
+    });
+    placeCfg();
+  };
+
+  // 队标加载不出来就换成首字母圆标
+  const logo = (u, code) => `<span class="lg"><b>${esc(String(code || '?').slice(0, 1))}</b>${u ? `<img src="${esc(u)}" alt="" loading="lazy">` : ''}</span>`;
+  const stateTag = m => m.state === 'live' ? '<em class="live">直播中</em>' : m.state === 'post' ? '<em class="done">已结束</em>' : '';
+  const vsRow = (a, b, na, nb, sa, sb, m) => {
+    const post = m.state !== 'pre', fin = m.state === 'post';
+    const score = post ? `<b class="${a.win ? 'w' : ''}">${sa ?? 0}</b><i>:</i><b class="${b.win ? 'w' : ''}">${sb ?? 0}</b>` : '<i class="vs">VS</i>';
+    return `<div class="vsrow"><div class="tm l ${fin && !a.win ? 'lose' : ''}">${logo(a.img, na)}<span>${esc(na)}</span></div>
+      <div class="sc">${score}</div>
+      <div class="tm r ${fin && !b.win ? 'lose' : ''}"><span>${esc(nb)}</span>${logo(b.img, nb)}</div></div>`;
+  };
+  const lolRow = (m, k) => {
+    const [a, b] = m.teams;
+    return `<li class="sp-it ${m.state}" data-k="${k}" title="${m.state === 'post' ? '看回放' : '看直播'}">
+      <div class="meta"><span class="lgt lg-${esc(m.lg)}">${esc(m.league)}</span><span>${nwHm(m.t)} · ${esc(m.stage)} · BO${m.bo}</span>${stateTag(m)}</div>
+      ${vsRow(a, b, a.code, b.code, a.wins, b.wins, m)}</li>`;
+  };
+  const nbaRow = (g, k) => `<li class="sp-it nba ${g.state}" data-k="${k}">
+      <div class="meta"><span class="lgt lg-nba">${esc(g.tag || 'NBA')}</span><span>${nwHm(g.t)}${g.detail ? ' · ' + esc(g.detail) : ''}</span>${stateTag(g)}</div>
+      ${vsRow(g.away, g.home, g.away.name, g.home.name, g.away.score, g.home.score, g)}
+      <div class="acts"><a data-go="game">▶ ${g.state === 'post' ? '全场回放' : g.state === 'live' ? '看直播' : '比赛页'}</a><a data-go="hl">✦ 集锦</a></div></li>`;
+
+  const items = k => {
+    const [t, l] = k.split(':'), r = cache[t];
+    const all = r && r.list || [];
+    return !l || l === 'all' ? all : all.filter(m => l === 'intl' ? !/^(lpl|lck)$/.test(m.lg) : m.lg === l);
+  };
+
+  // 定位到今天：今天有比赛就滚到「今天」那一组，没有就滚到下一个有比赛的日子（往后都没有就滚到底）
+  const toToday = (k, smooth) => {
+    const box = $('.sp-list', face(k)), today = spDay(Date.now()), m = items(k).find(x => spDay(x.t) >= today);
+    const h = m && box.querySelector(`.sp-day[data-d="${spDay(m.t)}"]`);
+    box.scrollTo({ top: h ? h.offsetTop - box.firstElementChild.offsetTop : box.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+  };
+
+  // 画一个面的列表；第一次有数据时定位到今天，之后保持滚动位置
+  const renderList = k => {
+    const t = k.split(':')[0], r = cache[t], list = items(k), box = $('.sp-list', face(k));
+    let html = '', day = null;
+    list.forEach((m, i) => {
+      const d = spDay(m.t);
+      if (d !== day) { html += `<div class="sp-day ${d === spDay(Date.now()) ? 'today' : ''}" data-d="${d}">${spDayName(m.t)}</div>`; day = d; }
+      html += t === 'lol' ? lolRow(m, i) : nbaRow(m, i);
+    });
+    const empty = !r ? '加载中…' : r.error ? r.error : t === 'nba' ? '半年内没有 NBA 比赛' : '半年内没有比赛';
+    const keep = box.scrollTop;
+    box.innerHTML = html || `<div class="empty">${esc(empty)}</div>`;
+    box.querySelectorAll('img').forEach(img => img.onerror = () => img.remove());
+    if (list.length && !scrolled.has(k)) { scrolled.add(k); toToday(k, false); }
+    else box.scrollTop = keep;
+    box.querySelectorAll('li.sp-it').forEach(li => li.onclick = e => {
+      const m = list[+li.dataset.k];
+      if (t === 'lol') return desk.openUrl(m.url);
+      const go = e.target.closest('[data-go]');
+      // NBA 点按钮去对应地方；点行的其它位置：打完了看集锦，没打完去比赛页
+      desk.openUrl(go ? m[go.dataset.go] : m.state === 'post' ? m.hl : m.game);
+    });
+  };
+  const renderTab = t => (t === 'lol' ? SP_LOL_LG.map(([v]) => 'lol:' + v) : ['nba']).forEach(renderList);
+
+  // 头部：当前页的更新时间；当前面没数据时不显示「今日」
+  const head = () => {
+    const r = cache[tab()];
+    $('.time', main).textContent = r && r.updated ? nwHm(r.updated) + ' 更新' : '';
+    $('.sp-today', main).style.visibility = items(curFace()).length ? '' : 'hidden';
+  };
+
+  main.querySelectorAll('.nw-range i').forEach(i => i.onclick = () => { if (i.dataset.t !== tab()) { setTab({ sports: i.dataset.t }); show(); } });
+  main.querySelectorAll('.sp-lg i').forEach(i => i.onclick = () => { if (i.dataset.l !== lg()) { setTab({ sportsLg: i.dataset.l }); show(); } });
+  $('.sp-today', main).onclick = () => toToday(curFace(), true);
+
+  // 两页各自定时刷新：有比赛在打 1 分钟一次（刷比分），否则 10 分钟
+  const timers = {};
+  const load = async t => {
+    clearTimeout(timers[t]);
+    try {
+      const r = await (t === 'lol' ? desk.sportsLol(src('lol')) : desk.sportsNba(src('nba')));
+      if (!alive) return;
+      cache[t] = r;
+    } catch {
+      if (!alive) return;
+      if (!cache[t] || cache[t].error) cache[t] = { list: [], error: '获取失败，稍后自动重试' };
+    }
+    renderTab(t); head();
+    const live = (cache[t].list || []).some(m => m.state === 'live');
+    // busy = 主进程还在后台翻更早的赛程，过一会儿再要一次
+    timers[t] = setTimeout(() => load(t), cache[t].busy ? 15e3 : live || cache[t].error ? 60e3 : 10 * 60e3);
+  };
+
+  body.dataset.theme = theme();
+  renderCfg();
+  renderTab('lol'); renderTab('nba');
+  show(false);
+  load('lol'); load('nba');
+  return () => { alive = false; Object.values(timers).forEach(clearTimeout); spinOuter.dispose(); spinInner.dispose(); disposeCfg(); };
+}
+
+/* ===================== 壁纸 =====================
+ * 当前壁纸预览 + 标题（点标题打开出处），按钮：上一张 / ♥ 收藏 / 换一张；下面一排最近的缩略图，点一下换回那张。
+ * 来源 / 更换频率 / 自定义关键词在设置条（modCfg，编辑态出现）。
+ * 状态都在主进程（config.wp，见 src/wallpaper.js），这里只负责显示；有变化主进程推 'wp' 事件过来。 */
+const wpListeners = new Set();
+desk.on('wp', v => wpListeners.forEach(f => f(v)));   // 只注册一次，模块重挂载时不会越积越多
+
+function mountWallpaper(body) {
+  let alive = true, v = null;
+  // 预览是一个四面立方体：换到更新的一张往左转、换回更早的往右转，新图先贴在要转过来的那一面上
+  body.innerHTML = `<div class="face front wp-face">
+    <div class="stage wp-stage"><div class="cube">${'<div class="face wp-side"><div class="wp-pv"></div></div>'.repeat(4)}</div>
+      <div class="wp-busy"><i></i>正在换壁纸…</div></div>
+    <div class="wp-bar"></div><div class="wp-strip"></div></div>`;
+  const main = $('.wp-face', body);
+  const sides = [...body.querySelectorAll('.wp-side')];
+  const spin = spinner($('.wp-stage', body), sides);
+  let shown;   // 预览正面现在是哪张（id；null = 还没有壁纸；undefined = 还没画过）
+  const { el: cfg, place: placeCfg, dispose: disposeCfg } = modCfg(body);
+  const act = async p => { const r = await p; if (alive && r && r.error) toast(r.error, true); };
+  // 历史按下载时间排（不按最近使用），「上一张」才是稳定的往回翻
+  const byTime = () => [...v.items].sort((a, b) => b.at - a.at || 0);
+  const srcName = () => (v.sources.find(s => s[0] === v.source) || [, ''])[1] + (v.source === 'custom' && v.q ? `「${v.q}」` : '');
+
+  const render = () => {
+    if (!v) return;
+    const list = byTime(), cur = v.items.find(i => i.id === v.cur), id = cur ? cur.id : null;
+    const paint = side => {
+      const pv = $('.wp-pv', side);
+      pv.style.backgroundImage = cur ? `url('${cur.thumb}')` : '';
+      pv.innerHTML = cur ? `<div class="wp-cap" title="查看出处">${esc(cur.title)}</div>` : '<div class="wp-empty">还没有换过壁纸<br>点下面的「换一张」</div>';
+      if (cur) $('.wp-cap', pv).onclick = () => desk.wpOpen(cur.id);
+    };
+    if (shown === undefined || id === shown) paint(sides[spin.index]);
+    else {
+      // 列表按时间新→旧：新的这张排在原来那张前面 = 往后换（左转），否则 = 往回翻（右转）
+      const a = list.findIndex(it => it.id === shown), b = list.findIndex(it => it.id === id);
+      const d = a < 0 || (b >= 0 && b < a) ? 1 : -1;
+      paint(sides[((spin.index + d) % 4 + 4) % 4]);
+      spin.step(d);
+    }
+    shown = id;
+    $('.wp-busy', main).style.display = v.busy ? '' : 'none';
+    $('.wp-bar', main).innerHTML = `
+        <span class="src">${esc(srcName())}</span>
+        <i class="prev" title="上一张">‹</i>
+        <i class="fav ${cur && cur.fav ? 'on' : ''}" title="${cur && cur.fav ? '取消收藏' : '收藏'}">♥</i>
+        <i class="next" title="按当前来源换一张">换一张 ›</i>`;
+    $('.wp-strip', main).innerHTML = list.slice(0, 16).map(it => `<b data-id="${esc(it.id)}" class="${it.id === v.cur ? 'on' : ''}" title="${esc(it.title)}" style="background-image:url('${it.thumb}')">${it.fav ? '<em>♥</em>' : ''}</b>`).join('');
+    $('.next', main).onclick = () => act(desk.wpNext());
+    $('.fav', main).onclick = () => cur && desk.wpFav(cur.id);
+    $('.prev', main).onclick = () => {
+      const i = list.findIndex(it => it.id === v.cur), older = list[i + 1];
+      older ? act(desk.wpApply(older.id)) : toast('已经是最早的一张了');
+    };
+    main.querySelectorAll('.wp-strip b').forEach(b => b.onclick = () => b.dataset.id !== v.cur && act(desk.wpApply(b.dataset.id)));
+    const on = $('.wp-strip b.on', main);
+    if (on) on.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  };
+
+  let cfgKey = '';
+  const renderCfg = () => {
+    const key = v.source + '|' + v.every;
+    if (key === cfgKey && cfg.contains(document.activeElement)) return;   // 正在输关键词时别把输入框重建掉
+    cfgKey = key;
+    const seg = (k, opts, curV) => `<div class="ec-seg wrap" data-key="${k}">${opts.map(([x, n]) => `<i data-v="${x}" class="${x === curV ? 'on' : ''}">${n}</i>`).join('')}</div>`;
+    cfg.innerHTML = `<span>来源</span>${seg('source', v.sources, v.source)}` +
+      (v.source === 'custom' ? `<span>关键词</span><input class="wp-q" placeholder="英文更准，如 mountain lake" value="${esc(v.q)}">` : '') +
+      `<span>更换</span>${seg('every', v.everys, v.every)}`;
+    cfg.querySelectorAll('.ec-seg i').forEach(i => i.onclick = () => desk.wpSet({ [i.parentNode.dataset.key]: i.dataset.v }));
+    const q = $('.wp-q', cfg);
+    if (q) {
+      const save = () => q.value.trim() !== v.q && desk.wpSet({ q: q.value.trim() });
+      q.onkeydown = e => { if (e.key === 'Enter') { save(); q.blur(); } };
+      q.onblur = save;
+    }
+    placeCfg();
+  };
+
+  const onWp = nv => { if (!alive) return; v = nv; render(); renderCfg(); };
+  wpListeners.add(onWp);
+  desk.wpGet().then(onWp);
+  return () => { alive = false; wpListeners.delete(onWp); spin.dispose(); disposeCfg(); };
+}
+
+/* ===================== 标签 =====================
+ * 交互照搬 Claude Code 外壳（玻璃CC）顶栏的标签面板：
+ *   · 顶部输入框：回车添加（新的排最上面），Shift / Ctrl+回车换行，截图可直接粘贴到光标处，点别处也会把写了的内容存进去；Esc 放弃
+ *   · 点前面的方框 = 完成：打勾弹一下 → 这条从吊牌上「撕下来」（撕纸声）→ 飘进「已完成」（折叠区，保留两天自动清掉）
+ *     点已完成里的 ✓ = 恢复：那条从已完成里揭起来，飞回列表最上面「啪」地贴上
+ *   · 点文字 = 就地编辑（超过 5 行的先展开，再点才编辑，已完成的也能改），回车保存（点别处也存），Ctrl+回车换行，清空 = 删除，Esc 放弃
+ *   · 按住一条不动 0.22 秒再拖 = 调整顺序；右键 = 删除；点缩略图放大 / 缩小
+ * 数据存在 config.tagNotes = { active: [{ id, ts, parts: [{ t: 'text'|'img', v }] }], done: [ …, doneAt ] }，
+ * 第一次从旧版 config.tags（[{ id, t }]）迁移过来，旧键不删。
+ * 外观固定吊牌（牛皮纸 + 金属扣眼 + 棉绳），旧的 config.tagTheme 不再读。 */
+const TG_KEEP = 2 * 86400e3, TG_HOLD = 220, TG_SLOP = 6;
+
+/* 标签的音效，WebAudio 现场合成（用到才建 AudioContext）：
+ *   tear(len, vol)  撕纸：一串越来越密、越来越响的纤维断裂"颗粒"，垫一层往高处扫的"嘶——"，最后脱开那一下
+ *   stick()         贴回：闷的一声"啪"（短促低频 + 中频噪声），再跟一下抹平的轻擦 */
+const TgSound = (() => {
+  let ctx = null, bus = null, noise = null;
+  const ac = () => {
+    if (!ctx) {
+      ctx = new AudioContext();
+      bus = ctx.createGain(); bus.gain.value = .6; bus.connect(ctx.destination);
+      noise = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+      const d = noise.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    }
+    if (ctx.state === 'suspended') ctx.resume();
+    return ctx;
+  };
+  const grain = (t, dur, freq, q, amp) => {
+    const s = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+    s.buffer = noise; f.type = 'bandpass'; f.frequency.value = freq; f.Q.value = q;
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(amp, t + .002); g.gain.exponentialRampToValueAtTime(.001, t + dur);
+    s.connect(f); f.connect(g); g.connect(bus);
+    s.start(t, Math.random() * .9, dur + .02);
+  };
+  function tear(len = .42, vol = 1) {
+    ac();
+    const t0 = ctx.currentTime + .01;
+    for (let t = t0; t < t0 + len;) {
+      const k = (t - t0) / len;
+      grain(t, .01 + Math.random() * .03, 1600 + Math.random() * 3800, 1 + Math.random() * 2.5, vol * (.12 + .5 * k) * (.4 + Math.random() * .6));
+      t += .003 + Math.random() * .014 * (1 - k * .6);
+    }
+    const s = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+    s.buffer = noise; f.type = 'bandpass'; f.Q.value = .8;
+    f.frequency.setValueAtTime(1300, t0); f.frequency.linearRampToValueAtTime(3400, t0 + len);
+    g.gain.setValueAtTime(0, t0); g.gain.linearRampToValueAtTime(.16 * vol, t0 + len * .8); g.gain.exponentialRampToValueAtTime(.001, t0 + len + .08);
+    s.connect(f); f.connect(g); g.connect(bus); s.start(t0, 0, len + .12);
+    grain(t0 + len, .07, 2600, .9, .7 * vol);
+  }
+  function stick() {
+    ac();
+    const t = ctx.currentTime + .005, o = ctx.createOscillator(), g = ctx.createGain();
+    grain(t, .05, 850, .7, .9);
+    o.frequency.setValueAtTime(170, t); o.frequency.exponentialRampToValueAtTime(65, t + .08);
+    g.gain.setValueAtTime(.5, t); g.gain.exponentialRampToValueAtTime(.001, t + .1);
+    o.connect(g); g.connect(bus); o.start(t); o.stop(t + .12);
+    grain(t + .06, .13, 3000, .6, .12);
+  }
+  return { tear, stick };
+})();
+
+function mountTags(body) {
+  let alive = true, doneOpen = false, seq = 0, dragEndedAt = 0, press = null, drag = null;
+  const data = () => {
+    if (!config.tagNotes) {
+      config.tagNotes = { active: (config.tags || []).map(x => ({ id: x.id, ts: Date.now(), parts: [{ t: 'text', v: x.t }] })), done: [] };
+      saveSoon(['tagNotes']);
+    }
+    return config.tagNotes;
+  };
+  const save = () => saveSoon(['tagNotes']);
+  const uid = () => 't' + Date.now().toString(36) + (seq++).toString(36);
+
+  // 棉绳画在卡片外面（卡片用 mask 打孔切角，里面的东西出不了卡片边）；绳子从扣眼穿出去往左上甩
+  body.innerHTML = `<div class="tg-wrap">
+    <svg class="tg-string" viewBox="0 0 120 90" preserveAspectRatio="none"><path d="M112 66 C 92 62, 70 70, 52 52 S 22 10, 2 4"/><path class="tw" d="M112 66 C 92 62, 70 70, 52 52 S 22 10, 2 4"/></svg>
+    <div class="tg-card"><i class="tg-hole"></i>
+      <div class="sk-head"><span class="title">标签</span><span class="time tg-n"></span></div>
+      <div class="tg-add"><div class="tg-input empty" contenteditable="true" spellcheck="false" data-ph="写一条，回车添加 · 可粘贴截图"></div></div>
+      <div class="tg-body"></div>
+    </div></div>`;
+  const list = $('.tg-body', body), input = $('.tg-input', body), addWrap = $('.tg-add', body);
+  body.dataset.theme = 'tag';
+
+  /* ---------- 列表 ---------- */
+  const purge = () => {
+    const d = data(), n = d.done.length;
+    d.done = d.done.filter(it => Date.now() - (it.doneAt || 0) < TG_KEEP);
+    return d.done.length !== n;
+  };
+  const paint = (el, parts) => {
+    el.innerHTML = '';
+    for (const p of parts) {
+      if (p.t === 'img') { const im = document.createElement('img'); im.className = 'tg-img'; im.src = p.v; el.appendChild(im); }
+      else { const sp = document.createElement('span'); sp.className = 'tg-tx'; sp.textContent = p.v; el.appendChild(sp); }
+    }
+  };
+
+  const render = () => {
+    if (purge()) save();
+    const { active, done } = data();
+    $('.tg-n', body).textContent = active.length ? `${active.length} 条` : '';
+    const prev = snap(), sy = list.scrollTop;
+    list.innerHTML = '';
+    if (!active.length && !done.length) list.innerHTML = '<div class="tg-empty">还没有标签，在上面写一条，回车添加</div>';
+    active.forEach(it => list.appendChild(rowEl(it, false)));
+    if (done.length) {
+      const sec = document.createElement('div');
+      sec.className = 'tg-sec' + (doneOpen ? ' open' : '');
+      sec.dataset.fid = 'sec:done';
+      sec.innerHTML = `<span class="chev">▶</span><span>已完成 · ${done.length}</span>`;
+      sec.onclick = () => { doneOpen = !doneOpen; render(); };
+      list.appendChild(sec);
+      if (doneOpen) done.forEach(it => list.appendChild(rowEl(it, true)));
+    }
+    list.scrollTop = Math.min(sy, Math.max(0, list.scrollHeight - list.clientHeight));
+    flip(prev);
+  };
+
+  const rowEl = (it, isDone) => {
+    const row = document.createElement('div');
+    row.className = 'tg-row' + (isDone ? ' is-done' : '');
+    row.dataset.fid = it.id;
+    const cb = document.createElement('b');
+    cb.className = 'tg-cb' + (isDone ? ' on' : '');
+    cb.textContent = isDone ? '✓' : '';
+    cb.title = isDone ? '取消完成' : '完成';
+    cb.onclick = e => {
+      e.stopPropagation();
+      if (row.classList.contains('busy') || main.isContentEditable) return;
+      row.classList.add('busy');
+      if (isDone) return restick(it, row);
+      cb.classList.add('on', 'pop'); cb.textContent = '✓';
+      setTimeout(() => { if (alive) tearOff(it, row); }, 220);
+    };
+    const main = document.createElement('div');
+    main.className = 'tg-main clip' + (isDone ? ' done' : '');
+    paint(main, it.parts);
+    const clamped = () => main.classList.contains('clip') && main.scrollHeight > main.clientHeight + 1;
+    main.onclick = e => {
+      if (main.isContentEditable || Date.now() - dragEndedAt < 250) return;
+      if (clamped()) return unfold(main);
+      if (e.target.classList.contains('tg-img')) return e.target.classList.toggle('big');
+      startEdit(it, isDone, main);
+    };
+    row.append(cb, main);
+    row.oncontextmenu = e => {
+      if (main.isContentEditable) return;
+      e.preventDefault(); e.stopPropagation(); cancelPress();
+      openListMenu(e.clientX, e.clientY, row, [{ label: '删除', icon: 'trash', danger: true, run: () => remove(it.id, isDone) }]);
+    };
+    // 按住不动一会儿再拖 = 排序（已完成的不排，它们自己会过期）
+    if (!isDone) row.onpointerdown = e => {
+      if (e.button !== 0 || main.isContentEditable || e.target.closest('.tg-cb')) return;
+      cancelPress();
+      press = { el: row, x: e.clientX, y: e.clientY, timer: setTimeout(() => beginDrag(), TG_HOLD) };
+    };
+    requestAnimationFrame(() => { main.title = clamped() ? '点击展开' : '点击编辑'; });
+    return row;
+  };
+
+  const move = (id, from, to) => {
+    const d = data(), i = d[from].findIndex(x => x.id === id);
+    if (i < 0) return;
+    const [it] = d[from].splice(i, 1);
+    if (to === 'done') it.doneAt = Date.now(); else delete it.doneAt;
+    d[to].unshift(it);
+    save(); render();
+  };
+  const remove = (id, isDone) => {
+    const arr = data()[isDone ? 'done' : 'active'], i = arr.findIndex(x => x.id === id);
+    if (i >= 0) { arr.splice(i, 1); save(); render(); }
+  };
+
+  /* ---------- 长按拖动排序 ---------- */
+  const cancelPress = () => { if (press) { clearTimeout(press.timer); press = null; } };
+  const dragOk = el => !!el && el.classList.contains('tg-row') && !el.classList.contains('is-done');
+  const beginDrag = () => {
+    if (!press) return;
+    drag = { el: press.el, startY: press.y, moved: false };
+    press = null;
+    drag.el.classList.add('dragging');
+    document.body.classList.add('tg-dragging');
+  };
+  const onMove = e => {
+    if (press && (Math.abs(e.clientX - press.x) > TG_SLOP || Math.abs(e.clientY - press.y) > TG_SLOP)) cancelPress();
+    if (!drag) return;
+    e.preventDefault();
+    const d = drag;
+    d.moved = true;
+    d.el.style.transform = `translateY(${e.clientY - d.startY}px)`;
+    // 中线越过邻居就换位，同时把起点挪掉邻居的高度，行才粘在指针上
+    const r = d.el.getBoundingClientRect(), mid = r.top + r.height / 2;
+    const p = d.el.previousElementSibling, n = d.el.nextElementSibling;
+    if (dragOk(p)) { const pr = p.getBoundingClientRect(); if (mid < pr.top + pr.height / 2) { list.insertBefore(d.el, p); d.startY -= pr.height; } }
+    if (dragOk(n)) { const nr = n.getBoundingClientRect(); if (mid > nr.top + nr.height / 2) { list.insertBefore(d.el, n.nextElementSibling); d.startY += nr.height; } }
+    d.el.style.transform = `translateY(${e.clientY - d.startY}px)`;
+  };
+  const endDrag = commit => {
+    cancelPress();
+    const d = drag;
+    if (!d) return;
+    drag = null;
+    d.el.style.transform = '';
+    d.el.classList.remove('dragging');
+    document.body.classList.remove('tg-dragging');
+    if (commit && d.moved) {
+      const ids = [...list.querySelectorAll('.tg-row:not(.is-done)')].map(el => el.dataset.fid);
+      const byId = new Map(data().active.map(it => [it.id, it]));
+      data().active = ids.map(id => byId.get(id)).filter(Boolean);
+      save();
+      dragEndedAt = Date.now();   // 吞掉这次松手产生的 click，免得拖完顺手进了编辑
+    }
+    render();
+  };
+  const onUp = () => endDrag(true);
+  const onBlurWin = () => endDrag(false);
+  addEventListener('pointermove', onMove);
+  addEventListener('pointerup', onUp);
+  addEventListener('blur', onBlurWin);
+
+  /* ---------- 撕下 / 贴回 ----------
+   * 都是做一张「纸条」替身（.tg-strip，挂在 document.body 上，不受卡片 mask 裁切）盖在原行位置上演：
+   * 撕下：原行藏起来留个空 → 撕口从左往右推过去，撕开的左半截绕撕口越翘越高、粘着的右半截越来越短（撕纸声）
+   *       → 撕完数据移到已完成并重排（FLIP 把空收掉）→ 整条往上一抛、摆正落进「已完成」（不翻转；收着时落到标题上淡掉），标题跳一下
+   * 贴回：纸条从已完成里揭起来 → 数据移回列表最上面 → 纸条飞过去、在上方悬一下再「啪」地压下（贴纸声），真行这时才露出来 */
+  const stripOf = (it, row, done) => {
+    const r = row.getBoundingClientRect();
+    const st = document.createElement('div');
+    st.className = 'tg-strip';
+    Object.assign(st.style, { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' });
+    // 上下两条毛边：随机锯齿，撕出来的纸边不会是直的
+    const edge = (y0, dir) => { const pts = []; for (let x = 0; x <= 100; x += 2 + Math.random() * 3) pts.push(`${Math.min(x, 100).toFixed(1)}% ${y0 + dir * Math.random() * 3}px`); pts.push(`100% ${y0}px`); return pts; };
+    const top = edge(0, 1), bot = edge(0, -1).map(p => p.replace(/(-?[\d.]+)px$/, (_, v) => `calc(100% + ${v}px)`)).reverse();
+    st.innerHTML = `<div class="tg-piece"><div class="tg-paper" style="clip-path:polygon(${[...top, ...bot].join(',')})"><b class="tg-cb${done ? ' on' : ''}">${done ? '✓' : ''}</b><div class="tg-main${done ? ' done' : ''}"></div></div></div>`;
+    paint(st.querySelector('.tg-main'), it.parts);
+    document.body.appendChild(st);
+    return { st, r };
+  };
+  const tearOff = (it, row) => {
+    const { st, r } = stripOf(it, row, true);
+    row.style.visibility = 'hidden';
+    // 拆成左右两片：左片 = 已经撕开的部分（绕撕口翘起来），右片 = 还粘在卡上的部分；撕口每帧往右推
+    const right = st.firstElementChild, pr = right.querySelector('.tg-paper');
+    const left = right.cloneNode(true), pl = left.querySelector('.tg-paper');
+    st.appendChild(left);
+    const W = r.width, H = pr.offsetHeight, rnd = (a, b) => a + Math.random() * (b - a);
+    const tops = [], bots = [], cut = [];
+    for (let x = 0; x <= W; x += rnd(4, 8)) { tops.push([x, rnd(0, 3)]); bots.push([x, H - rnd(0, 3)]); }
+    for (let y = 0; y <= H; y += 3) cut.push([rnd(-2.5, 2.5), y]);
+    cut[cut.length - 1][1] = H;
+    const pts = a => 'polygon(' + a.map(([x, y]) => `${x.toFixed(1)}px ${y.toFixed(1)}px`).join(',') + ')';
+    const frame = f => {
+      const fx = f * W, line = cut.map(([j, y]) => [fx + j, y]);
+      pl.style.clipPath = pts([[0, tops[0][1]], ...tops.filter(p => p[0] < fx), ...line, ...bots.filter(p => p[0] < fx).reverse()]);
+      pr.style.clipPath = pts([...line.slice(0, 1), ...tops.filter(p => p[0] > fx), [W, 0], [W, H], ...bots.filter(p => p[0] > fx).reverse(), ...line.slice().reverse()]);
+      // 翘起来的角度随撕开的长度变大（绕右边的撕口顺时针转 = 左端往上抬）；撕的时候一顿一顿的，带一点抖
+      const th = 1.5 + 11 * f, ty = -(1 + 7 * f), sh = (1 - f) * rnd(-.5, .5);
+      left.style.transformOrigin = `${fx}px 50%`;
+      left.style.transform = `translate(${sh}px,${ty}px) rotate(${th}deg)`;
+      left.style.filter = `drop-shadow(0 ${2 + 7 * f}px ${2 + 8 * f}px rgba(0,0,0,${.15 + .2 * f}))`;
+    };
+    frame(0);
+    const T = 520, t0 = performance.now();
+    TgSound.tear(T / 1000, .55);   // 音量 0~1，1 太吵
+    const tick = now => {
+      if (!alive) return st.remove();
+      const p = Math.min(1, (now - t0) / T);
+      // 先慢后快地撕开，再叠一点"卡一下、松一下"的顿挫
+      const f = Math.min(1, Math.max(0, p * p * (3 - 2 * p) + .018 * Math.sin(p * 52) * (1 - p)));
+      frame(p < 1 ? f : 1);
+      if (p < 1) return requestAnimationFrame(tick);
+      right.remove();
+      toss();
+    };
+    requestAnimationFrame(tick);
+    // 撕完了，整条往上抛再掉进「已完成」
+    const toss = () => {
+      move(it.id, 'active', 'done');
+      // 已完成展开着：落到它在已完成里的那一行上；收着：同样的走法落到标题上淡掉
+      const dst = list.querySelector(`.tg-row.is-done[data-fid="${it.id}"]`);
+      if (dst) Object.assign(dst.style, { transition: 'none', transform: '', visibility: 'hidden' });
+      const sec = list.querySelector('.tg-sec'), t = (dst || sec) && (dst || sec).getBoundingClientRect();
+      const dx = !t ? 30 : t.left - r.left;
+      const dy = !t ? 60 : dst ? t.top - r.top : t.top + t.height / 2 - (r.top + r.height / 2);
+      const D = 640;
+      left.animate([{ transform: left.style.transform, filter: left.style.filter }, { transform: 'none', filter: 'drop-shadow(0 1px 1px rgba(0,0,0,.15))' }],
+        { duration: D, easing: 'ease-in-out', fill: 'forwards' });
+      const fly = st.animate([
+        { transform: 'none', opacity: 1, easing: 'cubic-bezier(.2,.6,.4,1)' },   // 往上抛：先快后慢
+        { transform: `translate(${dx * .4}px,${Math.min(dy, 0) * .3 - 48}px) rotate(-14deg) scale(.92)`, opacity: 1, offset: .4, easing: 'cubic-bezier(.6,0,.8,.6)' },   // 往下掉：越掉越快
+        dst ? { transform: `translate(${dx}px,${dy}px) rotate(0deg)`, opacity: .7 }
+            : { transform: `translate(${dx}px,${dy}px) rotate(0deg) scale(.7)`, opacity: 0 },
+      ], { duration: D, fill: 'forwards' });
+      fly.onfinish = () => {
+        st.remove();
+        if (dst) Object.assign(dst.style, { visibility: '', transition: '' });
+        const s2 = list.querySelector('.tg-sec');
+        if (s2) { s2.classList.remove('bump'); void s2.offsetWidth; s2.classList.add('bump'); }
+      };
+    };
+  };
+  const restick = (it, row) => {
+    const { st, r } = stripOf(it, row, false);
+    row.style.visibility = 'hidden';
+    TgSound.tear(.16, .45);   // 从已完成里揭起来，轻轻一下
+    move(it.id, 'done', 'active');
+    list.scrollTop = 0;
+    const dst = list.querySelector(`.tg-row[data-fid="${it.id}"]`);
+    if (!dst) return st.remove();
+    Object.assign(dst.style, { transition: 'none', transform: '', visibility: 'hidden' });
+    const t = dst.getBoundingClientRect(), dx = t.left - r.left, dy = t.top - r.top;
+    const sx = t.width / r.width, D = 640;
+    const anim = st.animate([
+      { transform: 'none', filter: 'drop-shadow(0 1px 1px rgba(0,0,0,.15))' },
+      { transform: 'translate(-2px,-6px) rotate(3deg) scale(1.03)', filter: 'drop-shadow(0 8px 10px rgba(0,0,0,.3))', offset: .18 },
+      { transform: `translate(${dx}px,${dy - 26}px) rotate(-2.5deg) scale(${sx * 1.07})`, filter: 'drop-shadow(0 16px 16px rgba(0,0,0,.32))', offset: .72 },
+      { transform: `translate(${dx}px,${dy + 1}px) rotate(0) scale(${sx * .97})`, filter: 'drop-shadow(0 1px 1px rgba(0,0,0,.2))', offset: .86 },
+      { transform: `translate(${dx}px,${dy}px) scale(${sx})`, filter: 'drop-shadow(0 1px 1px rgba(0,0,0,.15))' },
+    ], { duration: D, easing: 'cubic-bezier(.3,.6,.4,1)', fill: 'forwards' });
+    setTimeout(() => { if (alive) TgSound.stick(); }, D * .84);
+    anim.onfinish = () => {
+      st.remove();
+      Object.assign(dst.style, { visibility: '', transition: '' });
+      dst.classList.add('tg-stick');
+      setTimeout(() => dst.classList.remove('tg-stick'), 420);
+    };
+  };
+
+  /* ---------- 动画：FLIP / 展开折叠 ---------- */
+  const snap = () => new Map([...list.querySelectorAll('[data-fid]')].map(el => [el.dataset.fid, el.getBoundingClientRect()]));
+  const flip = prev => {
+    if (!prev.size) return;
+    for (const el of list.querySelectorAll('[data-fid]')) {
+      const a = prev.get(el.dataset.fid), b = el.getBoundingClientRect();
+      if (!a) { el.classList.add('tg-in'); setTimeout(() => el.classList.remove('tg-in'), 300); continue; }
+      const dy = a.top - b.top;
+      if (Math.abs(dy) < 1 || Math.abs(dy) > 2000) continue;
+      el.style.transition = 'none';
+      el.style.transform = `translateY(${dy}px)`;
+      requestAnimationFrame(() => {
+        el.style.transition = 'transform .3s cubic-bezier(.22,.8,.24,1)';
+        el.style.transform = '';
+        setTimeout(() => { el.style.transition = ''; }, 300);
+      });
+    }
+  };
+  const animH = (el, from, to, after) => {
+    el.dataset.folding = '1';
+    Object.assign(el.style, { overflow: 'hidden', maxHeight: from + 'px' });
+    void el.offsetHeight;
+    el.style.transition = 'max-height .26s cubic-bezier(.22,.8,.24,1)';
+    el.style.maxHeight = to + 'px';
+    setTimeout(() => { if (after) after(); Object.assign(el.style, { transition: '', maxHeight: '', overflow: '' }); delete el.dataset.folding; }, 260);
+  };
+  const unfold = m => {
+    if (m.dataset.folding) return;
+    const from = m.getBoundingClientRect().height;
+    m.classList.remove('clip');
+    animH(m, from, m.scrollHeight);
+    m.title = '点击编辑';
+  };
+  const fold = m => {
+    if (m.dataset.folding) return;
+    const from = m.getBoundingClientRect().height;
+    m.classList.add('clip');
+    const to = m.getBoundingClientRect().height;
+    m.classList.remove('clip');
+    animH(m, from, to, () => m.classList.add('clip'));
+    m.title = '点击展开';
+  };
+  // 点别处：展开着的长标签收回去
+  list.addEventListener('click', e => {
+    for (const m of list.querySelectorAll('.tg-main:not(.clip)')) if (!m.isContentEditable && !m.contains(e.target)) fold(m);
+  });
+
+  /* ---------- 可编辑框：文字 + 图片按阅读顺序存成 parts ---------- */
+  const serialize = root => {
+    const parts = [];
+    const text = s => { if (!s) return; const l = parts[parts.length - 1]; if (l && l.t === 'text') l.v += s; else parts.push({ t: 'text', v: s }); };
+    const endsNL = () => { const l = parts[parts.length - 1]; return !l || (l.t === 'text' && /\n$/.test(l.v)); };
+    const walk = node => {
+      for (const ch of node.childNodes) {
+        if (ch.nodeType === 3) text(ch.nodeValue);
+        else if (ch.nodeName === 'IMG') { if (ch.src) parts.push({ t: 'img', v: ch.src }); }
+        else if (ch.nodeName === 'BR') text('\n');
+        else if (ch.nodeType === 1) { if (/^(DIV|P)$/.test(ch.nodeName) && !endsNL()) text('\n'); walk(ch); }
+      }
+    };
+    walk(root);
+    if (parts[0] && parts[0].t === 'text') parts[0].v = parts[0].v.replace(/^\n+/, '');
+    const tail = parts[parts.length - 1];
+    if (tail && tail.t === 'text') { tail.v = tail.v.replace(/\s+$/, ''); if (!tail.v) parts.pop(); }
+    return parts.filter(p => p.t === 'img' || p.v);
+  };
+  const syncEmpty = () => input.classList.toggle('empty', !input.textContent && !input.querySelector('img'));
+  const isEmpty = () => !input.textContent.trim() && !input.querySelector('img');
+  const insertNode = (root, node) => {
+    const sel = getSelection();
+    if (sel.rangeCount && root.contains(sel.anchorNode)) {
+      const r = sel.getRangeAt(0);
+      r.deleteContents(); r.insertNode(node); r.setStartAfter(node); r.collapse(true);
+      sel.removeAllRanges(); sel.addRange(r);
+    } else root.appendChild(node);
+    if (root === input) syncEmpty();
+  };
+  const insertText = (root, s) => {
+    const frag = document.createDocumentFragment();
+    s.split('\n').forEach((ln, i) => { if (i) frag.appendChild(document.createElement('br')); if (ln) frag.appendChild(document.createTextNode(ln)); });
+    const last = frag.lastChild, sel = getSelection();
+    if (sel.rangeCount && root.contains(sel.anchorNode)) {
+      const r = sel.getRangeAt(0);
+      r.deleteContents(); r.insertNode(frag);
+      if (last) { r.setStartAfter(last); r.collapse(true); sel.removeAllRanges(); sel.addRange(r); }
+    } else root.appendChild(frag);
+    // 以换行结尾、后面又没东西了：末尾的 <br> 不占行，得再垫一个光标才落得到新的空行上（中间插就不能垫，否则多出一个空行）
+    if (/\n$/.test(s) && last) {
+      const after = document.createRange();
+      after.setStartAfter(last); after.setEnd(root, root.childNodes.length);
+      if (!after.toString() && !after.cloneContents().querySelector('img,br')) last.after(document.createElement('br'));
+    }
+    if (root === input) syncEmpty();
+  };
+  // 键盘换行：交给浏览器的 insertLineBreak（它自己处理行尾占位和光标），不支持时才走 insertText
+  const newline = root => { if (!document.execCommand('insertLineBreak')) insertText(root, '\n'); if (root === input) syncEmpty(); };
+  // 截图缩到 1200px 以内转 JPEG 再存，原图动辄几 MB，会把配置文件撑大
+  const shrink = (file, cb) => {
+    const url = URL.createObjectURL(file), img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const s = Math.min(1, 1200 / Math.max(img.naturalWidth, img.naturalHeight));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(img.naturalWidth * s)); c.height = Math.max(1, Math.round(img.naturalHeight * s));
+      const cx = c.getContext('2d');
+      cx.fillStyle = '#fff'; cx.fillRect(0, 0, c.width, c.height);
+      cx.drawImage(img, 0, 0, c.width, c.height);
+      cb(c.toDataURL('image/jpeg', 0.82));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); cb(null); };
+    img.src = url;
+  };
+  const onPaste = (root, e) => {
+    e.preventDefault();
+    const dt = e.clipboardData, f = [...((dt && dt.items) || [])].find(it => it.kind === 'file' && /^image\//.test(it.type));
+    if (f) {
+      const im = document.createElement('img');
+      insertNode(root, im);
+      if (root === input) addWrap.classList.add('expanded');
+      shrink(f.getAsFile(), u => { if (u) im.src = u; else im.remove(); if (root === input) syncEmpty(); });
+    } else {
+      const t = dt ? dt.getData('text/plain') : '';   // 只收纯文本，网页复制来的富文本格式不要
+      if (t) insertText(root, t);
+    }
+  };
+
+  const startEdit = (it, isDone, main) => {
+    main.classList.remove('clip');
+    main.classList.add('editing');
+    main.contentEditable = 'true';
+    main.focus();
+    const sel = getSelection(), r = document.createRange();
+    r.selectNodeContents(main); r.collapse(false); sel.removeAllRanges(); sel.addRange(r);
+    const teardown = () => {
+      main.contentEditable = 'false'; main.classList.remove('editing');
+      main.removeEventListener('keydown', onKey); main.removeEventListener('paste', paste); main.removeEventListener('blur', commit);
+    };
+    const commit = () => {
+      const parts = serialize(main);
+      teardown();
+      if (!parts.length) return remove(it.id, isDone);   // 清空 = 删除
+      it.parts = parts; save(); render();
+    };
+    const onKey = e => {
+      if (e.key === 'Enter' && e.ctrlKey) { e.preventDefault(); newline(main); }
+      else if (e.key === 'Enter') { e.preventDefault(); commit(); }   // 直接存，别靠 blur：窗口没拿到系统焦点时 blur() 不发事件
+      else if (e.key === 'Escape') { e.preventDefault(); teardown(); render(); }
+      e.stopPropagation();
+    };
+    const paste = e => onPaste(main, e);
+    main.addEventListener('keydown', onKey); main.addEventListener('paste', paste); main.addEventListener('blur', commit);
+  };
+
+  /* ---------- 顶部输入框 ---------- */
+  const submit = refocus => {
+    const parts = serialize(input);
+    if (!parts.length) return;
+    data().active.unshift({ id: uid(), ts: Date.now(), parts });
+    save();
+    input.innerHTML = ''; syncEmpty();
+    render();
+    list.scrollTop = 0;
+    if (refocus) input.focus();
+  };
+  let skipBlur = false;
+  input.addEventListener('focus', () => addWrap.classList.add('expanded'));
+  input.addEventListener('blur', () => {
+    const skip = skipBlur; skipBlur = false;
+    // 写了东西点别处 = 存进去（Esc 离开、切到别的窗口不算）
+    if (!isEmpty() && !skip && document.hasFocus()) submit(false);
+    if (isEmpty()) addWrap.classList.remove('expanded');
+  });
+  input.addEventListener('input', syncEmpty);
+  input.addEventListener('paste', e => onPaste(input, e));
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.shiftKey)) { e.preventDefault(); newline(input); }
+    else if (e.key === 'Enter') { e.preventDefault(); submit(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); skipBlur = true; input.blur(); }
+    e.stopPropagation();
+  });
+
+  render();
+  const purgeTimer = setInterval(() => { if (purge()) { save(); render(); } }, 3600e3);
+  return () => {
+    alive = false; clearInterval(purgeTimer); cancelPress();
+    document.querySelectorAll('.tg-strip').forEach(el => el.remove());
+    removeEventListener('pointermove', onMove); removeEventListener('pointerup', onUp); removeEventListener('blur', onBlurWin);
+  };
+}
+
+/* ===================== 编辑态：移动 / 缩放（吸附 20px） ===================== */
+const SNAP = 20;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+let drag = null;
+
+// at：水波纹的波源（屏幕坐标），不给就从屏幕中心起
+function setEdit(on, at) {
+  if (document.body.classList.contains('edit') !== on) ripple(at);
+  document.body.classList.toggle('edit', on);
+  if (!on) {
+    $('#panel').classList.remove('show');
+    document.querySelectorAll('.mod.active').forEach(m => m.classList.remove('active'));
+  }
+}
+
+deskEl.addEventListener('pointerdown', e => {
+  if (!document.body.classList.contains('edit')) return;
+  const el = e.target.closest('.mod'); if (!el) return;
+  if (e.target.closest('.ec-cfg, .edit-live')) return;   // 模块里编辑态也能操作的部分（设置条、经济指标的添加页），点它不算拖模块
+  const k = el.dataset.k;
+  if (e.target.classList.contains('rm')) {
+    delete config.layout[k]; desk.setConfig({ layout: config.layout }); drawAll(); drawPanel(); return;
+  }
+  e.preventDefault();
+  document.querySelectorAll('.mod.active').forEach(m => m.classList.remove('active'));
+  el.classList.add('active');
+  drag = { el, k, dir: e.target.dataset.d || null, sx: e.clientX, sy: e.clientY, r: el.getBoundingClientRect() };
+  el.setPointerCapture(e.pointerId);
+});
+deskEl.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const W = innerWidth, H = innerHeight, { r } = drag, dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
+  const sn = v => Math.round(v / SNAP) * SNAP;
+  let x = r.left, y = r.top, w = r.width, h = r.height;
+const d = drag.dir;
+  if (!d) { x = clamp(sn(r.left + dx), 0, W - w); y = clamp(sn(r.top + dy), 0, H - h); }
+  else {
+    // 拖哪条边就只动哪条边，对边保持不动
+    const [mw, mh] = MODULES[drag.k].min;
+    let L = r.left, T = r.top, R = r.right, B = r.bottom;
+    if (d.includes('e')) R = clamp(sn(r.right + dx), L + mw, W);
+    if (d.includes('w')) L = clamp(sn(r.left + dx), 0, R - mw);
+    if (d.includes('s')) B = clamp(sn(r.bottom + dy), T + mh, H);
+    if (d.includes('n')) T = clamp(sn(r.top + dy), 0, B - mh);
+    x = L; y = T; w = R - L; h = B - T;
+  }
+  const p = { x: x / W * 100, y: y / H * 100, w: w / W * 100, h: h / H * 100 };
+  config.layout[drag.k] = p;
+  place(drag.el, p);
+  $('.size', drag.el).textContent = `${Math.round(w)} × ${Math.round(h)}`;
+});
+deskEl.addEventListener('pointerup', () => { if (drag) { desk.setConfig({ layout: config.layout }); drag = null; adaptText(); } });
+
+// 进出编辑态的水波纹：模块 / 图标按离波源的距离依次上浮回落，壁纸跟着鼓一下
+const WAVE_SPEED = 3.5;   // px/ms，波前推进速度，决定远处元素晚多久浮起
+function ripple(at) {
+  const x = at?.x ?? innerWidth / 2, y = at?.y ?? innerHeight / 2;
+  clearTimeout(ripple.t);
+  ripple.t = setTimeout(() => document.body.classList.remove('wave-wall'), 900);
+
+  $('#wall').style.transformOrigin = `${x + 16}px ${y + 16}px`;   // #wall 四边各外扩 16px
+  document.body.classList.remove('wave-wall'); void document.body.offsetWidth; document.body.classList.add('wave-wall');
+
+  // 图标模块整体不动、让里面的图标一个个浮，免得模块和图标叠两层起伏
+  const els = [...document.querySelectorAll('#desk .mod')].flatMap(m => {
+    const ics = m.querySelectorAll('.icon:not(.ghost)');
+    return ics.length ? [...ics] : [m];
+  });
+  els.forEach(el => {
+    const r = el.getBoundingClientRect();
+    if (!r.width) return;
+    const d = Math.hypot(r.left + r.width / 2 - x, r.top + r.height / 2 - y);
+    el.classList.remove('wave'); void el.offsetWidth;
+    el.style.setProperty('--wd', `${Math.round(d / WAVE_SPEED)}ms`);
+    el.classList.add('wave');
+    el.addEventListener('animationend', function done(e) {
+      if (e.target !== el || e.animationName !== 'waveFloat') return;
+      el.classList.remove('wave'); el.removeEventListener('animationend', done);
+    });
+  });
+}
+
+// 长按 600ms 切换编辑态，移动超过 8px 取消
+const LONG_PRESS = 600;
+let press = null;
+const cancelPress = () => { if (press) { clearTimeout(press.t); press = null; } };
+// 桌面上任何地方（壁纸、模块、模块里的空白、图标）的一次短按左键 = 把挡在桌面前面的窗口全部最小化。
+// 能点到桌面说明那一处没被别的窗口盖着；拖动 / 长按 / 点右键菜单 / 编辑态都不算
+let tap = null;
+addEventListener('pointerdown', e => {
+  tap = e.button === 0 && !e.target.closest('#ctx,.ghost') ? { x: e.clientX, y: e.clientY, t: Date.now() } : null;
+}, true);
+addEventListener('pointermove', e => { if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 8) tap = null; });
+deskEl.addEventListener('pointerdown', e => {
+  if (e.button !== 0 || e.target !== deskEl) return;
+  cancelPress();
+  try { deskEl.setPointerCapture(e.pointerId); } catch {}   // 松手在窗口外也能收到 pointerup
+  press = { x: e.clientX, y: e.clientY, t: setTimeout(() => {
+    const at = { x: press.x, y: press.y };
+    press = null; tap = null;
+    setEdit(!document.body.classList.contains('edit'), at);
+  }, LONG_PRESS) };
+});
+addEventListener('pointermove', e => { if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 8) cancelPress(); });
+// 短按壁纸空白处（没拖、没到长按时间）= 把挡在桌面前面的窗口全部最小化。编辑态、或这一下只是为了关右键菜单时不触发
+addEventListener('pointerup', () => {
+  if (tap && Date.now() - tap.t < LONG_PRESS && !swallowClick && !document.body.classList.contains('edit')) desk.minimizeAll();
+  tap = null;
+  cancelPress();
+});
+addEventListener('pointercancel', () => { tap = null; cancelPress(); });
+
+addEventListener('keydown', e => {
+  if (e.key === 'Escape' && document.body.classList.contains('edit')) setEdit(false);
+  if (e.key === 'F5') location.reload();
+});
+$('#btnDone').onclick = e => setEdit(false, { x: e.clientX, y: e.clientY });
+$('#btnAdd').onclick = () => $('#panel').classList.toggle('show');
+$('#btnReset').onclick = () => { config.layout = DEFAULT_LAYOUT(); desk.setConfig({ layout: config.layout }); drawAll(); drawPanel(); };
+
+function drawPanel() {
+  const P = $('#panel');
+  P.innerHTML = Object.entries(MODULES).map(([k, m]) => {
+    const on = !!config.layout[k];
+    return `<div class="opt ${on ? 'off' : ''}" data-k="${k}">${m.emoji} ${m.name}<span class="tag">${on ? '已在桌面' : '＋ 添加'}</span></div>`;
+  }).join('');
+  P.querySelectorAll('.opt').forEach(o => o.onclick = () => {
+    const k = o.dataset.k; if (config.layout[k]) return;
+    config.layout[k] = { ...MODULES[k].def }; desk.setConfig({ layout: config.layout }); drawAll(); drawPanel();
+  });
+}
+
+/* ===================== 输入框键盘焦点 ===================== */
+// 可编辑 div（标签的输入框、点文字就地编辑的 .tg-main）也算，不然点进去光标在闪却打不了字
+const KB_TARGET = 'input, textarea, [contenteditable="true"], .tg-main';
+addEventListener('focusin', e => { if (e.target.closest && e.target.closest(KB_TARGET)) desk.kbFocus(); });
+addEventListener('pointerdown', e => { if (e.target.closest && e.target.closest(KB_TARGET)) desk.kbFocus(); }, true);
+
+/* 输入法候选框跟着光标：算出光标在窗口里的位置报给主进程（主进程直接设给输入法，见 embed.setImePos）。
+ * input / textarea 拿不到光标坐标，用一个样式相同的隐形镜像 div 量出来；可编辑 div 直接取选区的矩形 */
+function caretRect(el) {
+  if (el.isContentEditable) {
+    const s = getSelection();
+    if (!s.rangeCount) return null;
+    const r = s.getRangeAt(0).cloneRange(); r.collapse(false);
+    const b = r.getClientRects()[0] || r.getBoundingClientRect();
+    if (b && (b.height || b.top)) return { x: b.left, y: b.top, h: b.height || 16 };
+    const e = el.getBoundingClientRect();   // 空的可编辑块没有矩形，退回元素左上
+    return { x: e.left + 4, y: e.top + 4, h: parseFloat(getComputedStyle(el).lineHeight) || 18 };
+  }
+  if (typeof el.selectionEnd !== 'number') return null;
+  const cs = getComputedStyle(el), m = document.createElement('div');
+  for (const p of ['boxSizing', 'width', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth',
+    'borderBottomWidth', 'borderLeftWidth', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing', 'lineHeight', 'textIndent', 'textTransform', 'wordSpacing', 'tabSize'])
+    m.style[p] = cs[p];
+  const area = el.tagName === 'TEXTAREA';
+  Object.assign(m.style, { position: 'fixed', left: '-9999px', top: '0', visibility: 'hidden', overflow: 'hidden',
+    whiteSpace: area ? 'pre-wrap' : 'pre', wordWrap: area ? 'break-word' : 'normal' });
+  m.textContent = el.value.slice(0, el.selectionEnd);
+  const mark = document.createElement('span'); mark.textContent = '​'; m.appendChild(mark);
+  document.body.appendChild(m);
+  const e = el.getBoundingClientRect();
+  const x = e.left + mark.offsetLeft - el.scrollLeft, y = e.top + mark.offsetTop - el.scrollTop;
+  const h = mark.offsetHeight || parseFloat(cs.fontSize) * 1.3;
+  m.remove();
+  return { x: Math.min(x, e.right - 2), y: Math.max(e.top, Math.min(y, e.bottom - h)), h };
+}
+let caretRaf = 0;
+function reportCaret() {
+  if (caretRaf) return;
+  caretRaf = requestAnimationFrame(() => {
+    caretRaf = 0;
+    const el = document.activeElement;
+    if (!el || !el.closest || !el.closest(KB_TARGET)) return;
+    const r = caretRect(el);
+    if (r) desk.imeCaret(r.x, r.y, r.h);
+  });
+}
+['focusin', 'input', 'keydown', 'keyup', 'click', 'compositionstart', 'compositionupdate'].forEach(t => addEventListener(t, reportCaret, true));
+document.addEventListener('selectionchange', reportCaret);
+
+/* ===================== 壁纸 ===================== */
+const setWall = u => { if (u) $('#wall').style.backgroundImage = `url("${u}")`; };
+
+// 壁纸亮度网格（主进程算好的缩略灰度图），用来判断某块区域下面的壁纸是亮还是暗
+let luma = null;
+async function loadLuma() { luma = await desk.wallpaperLuma(); adaptText(); }
+
+// 区域内壁纸亮度取 80 分位：只要有一大片是亮的就算亮，宁可提前切成深色字
+function lumaAt(rect) {
+  if (!luma) return 0;
+  const W = innerWidth, H = innerHeight;
+  const s = Math.max(W / luma.iw, H / luma.ih);              // background-size: cover
+  const ox = (W - luma.iw * s) / 2, oy = (H - luma.ih * s) / 2;
+  const gx = x => Math.floor(clamp((x - ox) / s / luma.iw * luma.w, 0, luma.w - 1));
+  const gy = y => Math.floor(clamp((y - oy) / s / luma.ih * luma.h, 0, luma.h - 1));
+  const v = [];
+  for (let y = gy(rect.top); y <= gy(rect.bottom); y++)
+    for (let x = gx(rect.left); x <= gx(rect.right); x++) v.push(luma.l[y * luma.w + x]);
+  v.sort((a, b) => a - b);
+  return v[Math.floor(v.length * 0.8)] || 0;
+}
+
+function adaptText() {
+  const d = document.querySelector('.clock .date');
+  if (d) d.classList.toggle('on-light', lumaAt(d.getBoundingClientRect()) > 0.62);
+}
+addEventListener('resize', adaptText);
+
+/* ===================== 输入调试（userData\debug-input 存在时才开） =====================
+ * 记鼠标经过的元素变化、按下 / 点击，以及该点 elementFromPoint 的结果，写进 desk.log */
+function debugInput() {
+  const d = el => !el || !el.tagName ? String(el) : el.tagName.toLowerCase() + (el.className && typeof el.className === 'string' ? '.' + el.className.trim().replace(/\s+/g, '.') : '') +
+    (el.dataset && el.dataset.k ? `[${el.dataset.k}]` : '') + (el.closest && el.closest('.mod') ? ' @' + el.closest('.mod').dataset.k : '');
+  const L = s => desk.debugLog(s);
+  L(`start body=${document.body.className} ${innerWidth}x${innerHeight} dpr=${devicePixelRatio}`);
+  ['pointerover', 'pointerdown', 'pointerup', 'click', 'pointercancel', 'lostpointercapture'].forEach(t => addEventListener(t, e => {
+    const top = document.elementFromPoint(e.clientX, e.clientY);
+    L(`${t} ${Math.round(e.clientX)},${Math.round(e.clientY)} target=${d(e.target)}${top !== e.target ? ' top=' + d(top) : ''} body=${document.body.className}`);
+  }, true));
+  document.querySelectorAll('.mod.desktop .seg i').forEach(t => {
+    t.addEventListener('pointerenter', () => L('tab enter ' + t.dataset.k));
+    t.addEventListener('pointerleave', () => L('tab leave ' + t.dataset.k));
+  });
+  ['blur', 'focus'].forEach(t => addEventListener(t, () => L('window ' + t)));
+  // 切换标签：记 --rot 和 1 秒后立方体实际算出来的 transform（看 DOM 切了画面有没有跟上）
+  const cube = document.querySelector('.mod.desktop .cube');
+  if (cube) new MutationObserver(() => {
+    const rot = cube.style.getPropertyValue('--rot'), fronts = [...cube.children].map(f => f.dataset.k + (f.classList.contains('front') ? '*' : '')).join(',');
+    L(`cube --rot=${rot} faces=${fronts} transition=${cube.style.transition || '(css)'}`);
+    setTimeout(() => L(`cube +1s transform=${getComputedStyle(cube).transform} anims=${cube.getAnimations().length}`), 1000);
+  }).observe(cube, { attributes: true, attributeFilter: ['style'] });
+}
+
+/* ===================== 启动 ===================== */
+(async () => {
+  config = await desk.getConfig();
+  if (!config.layout) { config.layout = DEFAULT_LAYOUT(); desk.setConfig({ layout: config.layout }); }
+  // 壁纸部件是后加的：老布局里自动放一次（右下角空位），之后用户移除了就不再加回来
+  if (!config.wpAdded) {
+    config.wpAdded = true;
+    if (!config.layout.wallpaper) config.layout.wallpaper = { ...MODULES.wallpaper.def };
+    desk.setConfig({ layout: config.layout, wpAdded: true });
+  }
+  if (config.layout.apps || config.layout.files) {
+    if (!config.layout.desktop) config.layout.desktop = config.layout.apps || config.layout.files;
+    delete config.layout.apps; delete config.layout.files;
+    desk.setConfig({ layout: config.layout });
+  }
+  setWall(await desk.wallpaper());
+  loadLuma();
+  document.documentElement.style.setProperty('--veil', config.veil ?? 0.6);   // 遮罩强度固定用已保存的值，不再提供滑块
+  drawAll();
+  drawPanel();
+  refreshDesktop();
+  if (await desk.debugInput()) debugInput();   // 放在 drawAll 之后，标签元素已经在了
+  desk.on('desktop-changed', () => { iconUrls.clear(); refreshDesktop(); });
+  desk.on('wallpaper', u => { setWall(u); loadLuma(); });
+  desk.on('edit', on => setEdit(on));
+})();

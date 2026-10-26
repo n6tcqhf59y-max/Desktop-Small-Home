@@ -1,0 +1,343 @@
+<!doctype html><html><head><meta charset="utf-8">
+<link rel="stylesheet" href="../_shared/frame.css">
+</head><body>
+<script>
+(function () {
+  const W = 840;            // 山体 tile 宽度（可无缝平移）
+  const TH = 590;           // tile 高度
+  const DPR = Math.min(2, window.devicePixelRatio || 1);
+  const TAU = Math.PI * 2;
+
+  // ---------- 工具 ----------
+  function rng(seed) { let s = seed >>> 0; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
+  const hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+  const mix = (a, b, t) => { const A = hex(a), B = hex(b); return `rgb(${A.map((v, i) => Math.round(v + (B[i] - v) * t)).join(',')})`; };
+  const rgba = (h, a) => { const A = hex(h); return `rgba(${A.join(',')},${a})`; };
+  function mk(w, h) { const c = document.createElement('canvas'); c.width = Math.ceil(w * DPR); c.height = Math.ceil(h * DPR); const x = c.getContext('2d'); x.scale(DPR, DPR); return [c, x]; }
+
+  // 周期噪声：整数频率正弦叠加，tile 首尾无缝
+  function makeRidge(seed, sharp) {
+    const r = rng(seed), fr = [1, 2, 3, 5, 8, 13, 21, 34], ph = fr.map(() => r() * TAU);
+    const am = fr.map((f, i) => 1 / Math.pow(i + 1, sharp ? 0.85 : 1.1));
+    let sum = 0; am.forEach(a => sum += a);
+    return x => {
+      let v = 0;
+      for (let i = 0; i < fr.length; i++) {
+        const s = Math.sin(TAU * fr[i] * x / W + ph[i]);
+        v += am[i] * (sharp && i < 5 ? 1 - Math.abs(s) * 1.0 : (s * 0.5 + 0.5));
+      }
+      return v / sum; // 0..1
+    };
+  }
+
+  // ---------- 配色 ----------
+  const PAL = {
+    sunny: {
+      sky: ['#3f86d8', '#8ec3ee', '#ffe2b0'], haze: '#ffd7a6', mist: 0.55,
+      layers: ['#8a9cc6', '#6f8aa6', '#4c8a72', '#2e6b4a', '#123a2c'], cloud: ['#ffffff', '#ffe9cc', '#c9d8ee'],
+    },
+    cloudy: {
+      sky: ['#5f7388', '#8fa2b3', '#c2ced6'], haze: '#b4c1cb', mist: 0.5,
+      layers: ['#7f93a6', '#657f90', '#4b6b6e', '#33504d', '#1d3231'], cloud: ['#eef2f6', '#cdd7e0', '#98a6b6'],
+    },
+    rain: {
+      sky: ['#1e2733', '#34414f', '#566678'], haze: '#4a596b', mist: 0.5,
+      layers: ['#4a5b6e', '#3b4d5d', '#2c4047', '#1e2f35', '#0f1a1e'], cloud: ['#6d7a89', '#46525f', '#2c3641'],
+    },
+    snow: {
+      sky: ['#869fc0', '#b9c9de', '#e8eff8'], haze: '#dce7f3', mist: 0.55,
+      layers: ['#98abc8', '#7f94b4', '#7f96b2', '#566c85', '#2f3c4c'], cloud: ['#f4f8fc', '#d3deec', '#a7b8cf'],
+    },
+  };
+  const FOG = [0.64, 0.46, 0.3, 0.14, 0.0];
+  // 每层：基线、振幅、尖锐、有无树、树高、树密度
+  const LAY = [
+    { base: 372, amp: 135, sharp: true,  trees: 0 },
+    { base: 408, amp: 86,  sharp: true,  trees: 0 },
+    { base: 446, amp: 54,  sharp: false, trees: 1, th: [14, 24], n: 60 },
+    { base: 492, amp: 34,  sharp: false, trees: 1, th: [26, 44], n: 36 },
+    { base: 541, amp: 18,  sharp: false, trees: 2, th: [36, 60], n: 8 },
+  ];
+  const SPEED = [1.6, 3.2, 6, 10, 15];
+
+  function pine(g, x, y, h, w, col) {
+    g.fillStyle = col; g.beginPath();
+    const tiers = h > 40 ? 4 : 3;
+    g.moveTo(x, y - h);
+    for (let i = 1; i <= tiers; i++) {
+      const yy = y - h + (h * i / tiers) * 0.98, ww = w * (0.35 + 0.65 * i / tiers);
+      g.lineTo(x + ww / 2, yy); g.lineTo(x + ww / 4, yy - 1); // 层缘
+      if (i < tiers) g.lineTo(x + ww / 2.8, yy - 1);
+    }
+    for (let i = tiers; i >= 1; i--) {
+      const yy = y - h + (h * i / tiers) * 0.98, ww = w * (0.35 + 0.65 * i / tiers);
+      if (i < tiers) g.lineTo(x - ww / 2.8, yy - 1);
+      g.lineTo(x - ww / 4, yy - 1); g.lineTo(x - ww / 2, yy);
+    }
+    g.closePath(); g.fill();
+  }
+
+  // ---------- 生成一层山体 tile ----------
+  function buildLayer(kind, i) {
+    const P = PAL[kind], L = LAY[i], [c, g] = mk(W, TH);
+    const f = ridge => ridge;
+    const ridge = makeRidge(11 + i * 37 + (i > 1 ? 5 : 0), L.sharp);
+    const top = mix(P.layers[i], P.haze, FOG[i]);
+    const bot = mix(P.layers[i], P.haze, Math.min(1, FOG[i] + (i === 4 ? 0.0 : 0.34)));
+    const yAt = x => L.base - ridge(x) * L.amp;
+    let minY = 1e9; for (let x = 0; x < W; x += 2) minY = Math.min(minY, yAt(x));
+    const grad = g.createLinearGradient(0, minY, 0, L.base + 40);
+    grad.addColorStop(0, top); grad.addColorStop(1, bot);
+    g.fillStyle = grad;
+    g.beginPath(); g.moveTo(0, TH);
+    for (let x = 0; x <= W; x += 1.5) g.lineTo(x, yAt(x));
+    g.lineTo(W, TH); g.closePath(); g.fill();
+
+    // 受光面：整体提亮后，用左下偏移的原色副本盖住，只在朝右（向阳）的坡面留下亮边，形成体积感
+    if (i < 3) {
+      g.save(); g.clip();
+      g.fillStyle = kind === 'rain' ? 'rgba(200,215,235,0.10)' : 'rgba(255,245,225,0.20)';
+      g.fillRect(0, minY - 5, W, TH);
+      g.translate(-9 - i * 2, 7 + i * 2);
+      g.fillStyle = grad;
+      g.beginPath(); g.moveTo(-40, TH + 20);
+      for (let x = -40; x <= W + 40; x += 1.5) g.lineTo(x, yAt(((x % W) + W) % W));
+      g.lineTo(W + 40, TH + 20); g.closePath(); g.fill();
+      g.restore();
+    }
+    // 积雪
+    if (kind === 'snow' && i <= 2) {
+      const snowLine = i === 0 ? L.base - L.amp * 0.4 : i === 1 ? L.base - L.amp * 0.5 : 1e9;
+      const rr = rng(77 + i), cap = i < 2 ? 'rgba(248,252,255,0.96)' : null;
+      if (i < 2) {
+        for (let x = 0; x < W; x += 1) {
+          const y = yAt(x);
+          if (y < snowLine) {
+            const depth = (snowLine - y) * 0.55 + 4 + Math.sin(x * 0.5) * 2 + Math.sin(x * 0.13 + i) * 3;
+            const sg = g.createLinearGradient(0, y, 0, y + depth);
+            sg.addColorStop(0, 'rgba(250,253,255,0.97)'); sg.addColorStop(1, 'rgba(225,236,250,0.0)');
+            g.fillStyle = sg; g.fillRect(x, y, 1.2, depth);
+            // 背光面雪带蓝影
+            if (yAt(x + 3) - yAt(x - 3) > 0) { g.fillStyle = 'rgba(150,175,215,0.35)'; g.fillRect(x, y + 1, 1.2, depth * 0.7); }
+          }
+        }
+      } else if (false) {
+        g.strokeStyle = 'rgba(245,250,255,0.9)'; g.lineWidth = 3; g.beginPath();
+        for (let x = 0; x <= W; x += 2) { const y = yAt(x); x ? g.lineTo(x, y + 1) : g.moveTo(x, y + 1); }
+        g.stroke();
+      }
+    }
+    // 树
+    if (L.trees) {
+      const r = rng(301 + i * 13), tc = mix(P.layers[i], P.haze, Math.max(0, FOG[i] - 0.06));
+      const n = L.n, list = [];
+      for (let k = 0; k < n; k++) list.push(r() * W);
+      list.sort((a, b) => a - b);
+      list.forEach(x => {
+        const h = L.th[0] + r() * (L.th[1] - L.th[0]), w = h * (0.42 + r() * 0.12), y = yAt(x) + h * 0.12;
+        [0, -W, W].forEach(o => { if (x + o > -40 && x + o < W + 40) {
+          pine(g, x + o, y, h, w, tc);
+          if (kind === 'snow') { g.save(); g.globalAlpha = 0.5; pine(g, x + o + h * 0.05, y - h * 0.1, h * 0.8, w * 0.5, 'rgb(240,247,255)'); g.restore(); }
+        } });
+      });
+    }
+    // 前景：大松树 + 草
+    if (L.trees === 2) {
+      const dark = mix(P.layers[4], '#000000', 0.15);
+      [[70, 210, 78], [405, 150, 60], [640, 235, 88], [790, 130, 54]].forEach(([x, h, w]) => {
+        [0, -W, W].forEach(o => {
+          g.fillStyle = dark; g.fillRect(x + o - 3, yAt(x) - h * 0.2, 6, h * 0.25);
+          pine(g, x + o, yAt(x) + 6, h, w, dark);
+          if (kind === 'snow') { g.save(); g.globalAlpha = 0.5; pine(g, x + o - 2, yAt(x) + 3, h * 0.9, w * 0.55, 'rgb(235,244,255)'); g.restore(); }
+        });
+      });
+      const r2 = rng(5); g.strokeStyle = dark; g.lineWidth = 1.4; g.lineCap = 'round';
+      for (let x = 0; x < W; x += 5) {
+        const y = yAt(x), hh = 5 + r2() * 12, lean = (r2() - 0.5) * 6;
+        g.beginPath(); g.moveTo(x, y + 4); g.quadraticCurveTo(x + lean * 0.3, y - hh * 0.6, x + lean, y - hh); g.stroke();
+      }
+      if (kind === 'snow') { g.fillStyle = 'rgba(240,247,255,0.85)'; for (let x = 0; x < W; x += 2) { const y = yAt(x); g.fillRect(x, y - 1, 2.2, 4 + Math.sin(x * .2) * 1.5); } }
+    }
+    return c;
+  }
+
+  // ---------- 云精灵 ----------
+  function buildCloud(kind, seed, big) {
+    const P = PAL[kind], r = rng(seed), w = 300, h = 110, [c, g] = mk(w, h);
+    const n = 16 + (r() * 8 | 0);
+    for (let k = 0; k < n; k++) {
+      const t = k / (n - 1), x = 40 + t * (w - 80) + (r() - .5) * 20;
+      const rad = (22 + r() * 24) * (1 - Math.abs(t - 0.5) * 0.9) * (big ? 1.2 : 1), y = h * 0.62 - rad * 0.35 - r() * 12;
+      const gr = g.createRadialGradient(x, y - rad * 0.2, rad * 0.1, x, y, rad);
+      gr.addColorStop(0, rgba(P.cloud[0], 0.95)); gr.addColorStop(0.55, rgba(P.cloud[1], 0.7)); gr.addColorStop(1, rgba(P.cloud[1], 0));
+      g.fillStyle = gr; g.beginPath(); g.arc(x, y, rad, 0, TAU); g.fill();
+    }
+    // 底部阴影 & 平底
+    g.globalCompositeOperation = 'source-atop';
+    const sg = g.createLinearGradient(0, h * 0.25, 0, h * 0.72);
+    sg.addColorStop(0, 'rgba(0,0,0,0)'); sg.addColorStop(1, rgba(P.cloud[2], 0.85));
+    g.fillStyle = sg; g.fillRect(0, 0, w, h);
+    g.globalCompositeOperation = 'destination-out';
+    const fg = g.createLinearGradient(0, h * 0.66, 0, h * 0.78);
+    fg.addColorStop(0, 'rgba(0,0,0,0)'); fg.addColorStop(1, 'rgba(0,0,0,1)');
+    g.fillStyle = fg; g.fillRect(0, h * 0.66, w, h);
+    return c;
+  }
+  function buildMist(color) {
+    const [c, g] = mk(400, 120);
+    g.translate(200, 60); g.scale(1, 0.3);
+    const gr = g.createRadialGradient(0, 0, 0, 0, 0, 200);
+    gr.addColorStop(0, rgba(color, 0.55)); gr.addColorStop(0.6, rgba(color, 0.2)); gr.addColorStop(1, rgba(color, 0));
+    g.fillStyle = gr; g.beginPath(); g.arc(0, 0, 200, 0, TAU); g.fill();
+    return c;
+  }
+  function buildFlake(blur) {
+    const s = 24, [c, g] = mk(s, s), gr = g.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
+    gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(blur ? 0.3 : 0.5, 'rgba(255,255,255,0.85)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = gr; g.fillRect(0, 0, s, s); return c;
+  }
+
+  // ---------- 全局：共享 rAF + FPS ----------
+  const loops = []; let started = false;
+  function startLoop() {
+    if (started) return; started = true;
+    let last = performance.now(), t0 = last, frames = 0, reported = false;
+    (function tick(now) {
+      const dt = Math.min(0.05, (now - last) / 1000); last = now;
+      loops.forEach(f => f(dt, now / 1000));
+      frames++;
+      if (!reported && now - t0 > 3000) { reported = true; console.log('FPS ' + (frames * 1000 / (now - t0)).toFixed(1)); }
+      requestAnimationFrame(tick);
+    })(last);
+  }
+
+  // ---------- mount ----------
+  window.DEMO = {
+    name: '04 多层视差插画场景（Canvas2D 程序化山形）',
+    mount(el, kind, { w, h }) {
+      const P = PAL[kind], R = rng(kind.length * 991 + 3);
+      const cv = document.createElement('canvas');
+      cv.width = w * DPR; cv.height = h * DPR; cv.style.width = w + 'px'; cv.style.height = h + 'px';
+      el.appendChild(cv); const g = cv.getContext('2d'); g.scale(DPR, DPR);
+
+      // 天空（静态）
+      const [sky, sg] = mk(w, h);
+      const sgr = sg.createLinearGradient(0, 0, 0, 400);
+      sgr.addColorStop(0, P.sky[0]); sgr.addColorStop(0.55, P.sky[1]); sgr.addColorStop(1, P.sky[2]);
+      sg.fillStyle = sgr; sg.fillRect(0, 0, w, h);
+
+      const layers = LAY.map((_, i) => buildLayer(kind, i));
+
+      // 云
+      const cloudSprites = [buildCloud(kind, 1, false), buildCloud(kind, 2, false), buildCloud(kind, 3, true)];
+      const clouds = [];
+      const addCloud = (layer, y, sc, sp, a, n) => { for (let k = 0; k < n; k++) clouds.push({ s: cloudSprites[(R() * 3) | 0], layer, x: R() * (w + 300 * sc), y: y + (R() - .5) * 30, sc: sc * (0.8 + R() * 0.4), sp, a }); };
+      if (kind === 'sunny') { addCloud(0, 130, 0.55, 5, 0.95, 3); addCloud(0, 205, 0.4, 3, 0.85, 2); }
+      if (kind === 'cloudy') { addCloud(0, 70, 1.2, 7, 0.95, 4); addCloud(0, 190, 1.0, 5, 0.9, 4); addCloud(1, 300, 0.9, 9, 0.8, 3); addCloud(2, 370, 0.85, 12, 0.75, 3); addCloud(3, 430, 0.8, 16, 0.55, 2); }
+      if (kind === 'rain') { addCloud(0, 40, 1.5, 8, 1, 4); addCloud(0, 150, 1.3, 6, 0.95, 4); addCloud(1, 280, 1.0, 10, 0.8, 3); addCloud(2, 360, 0.9, 13, 0.6, 3); }
+      if (kind === 'snow') { addCloud(0, 80, 1.3, 4, 0.9, 3); addCloud(0, 200, 1.0, 3, 0.8, 3); addCloud(1, 320, 0.8, 6, 0.6, 2); }
+
+      // 雾
+      const mist = buildMist(P.haze);
+      const mists = [];
+      const addMist = (layer, y, sc, sp, a, n) => { for (let k = 0; k < n; k++) mists.push({ layer, x: R() * w * 1.5, y: y + (R() - .5) * 14, sc: sc * (0.8 + R() * .5), sp, a }); };
+      if (kind === 'sunny') { addMist(1, 420, 1.3, 3, 0.55, 3); addMist(2, 460, 1.4, 4, 0.5, 3); }
+      if (kind === 'cloudy') { addMist(1, 420, 1.4, 4, 0.7, 3); addMist(2, 462, 1.5, 6, 0.7, 3); addMist(3, 500, 1.6, 8, 0.6, 3); }
+      if (kind === 'rain') { addMist(1, 420, 1.6, 6, 0.8, 4); addMist(2, 462, 1.7, 8, 0.8, 4); addMist(3, 505, 1.8, 11, 0.8, 4); addMist(5, 548, 2.2, 14, 0.7, 5); }
+      if (kind === 'snow') { addMist(1, 425, 1.5, 3, 0.7, 3); addMist(2, 465, 1.6, 5, 0.65, 3); addMist(3, 510, 1.6, 7, 0.5, 3); }
+
+      // 降水
+      const far = [], near = [];
+      const flakeS = buildFlake(false), flakeB = buildFlake(true);
+      if (kind === 'rain') {
+        for (let k = 0; k < 90; k++) far.push({ x: R() * (w + 60), y: R() * h, l: 7 + R() * 7, v: 420 + R() * 120, a: 0.22 + R() * .15 });
+        for (let k = 0; k < 70; k++) near.push({ x: R() * (w + 120), y: R() * h, l: 22 + R() * 18, v: 900 + R() * 300, a: 0.3 + R() * .3 });
+      }
+      if (kind === 'snow') {
+        for (let k = 0; k < 110; k++) far.push({ x: R() * w, y: R() * h, r: 0.9 + R() * 1.1, v: 18 + R() * 14, ph: R() * TAU, a: 0.5 + R() * .3 });
+        for (let k = 0; k < 38; k++) near.push({ x: R() * w, y: R() * h, r: 2.2 + R() * 3.2, v: 45 + R() * 35, ph: R() * TAU, a: 0.65 + R() * .3 });
+      }
+
+      // 飞鸟
+      const birds = kind === 'sunny' ? Array.from({ length: 6 }, (_, k) => ({ x: R() * w, y: 190 + R() * 110, s: 0.7 + R() * 0.7, ph: R() * TAU, v: 18 + R() * 10 })) : [];
+
+      const sunX = 285, sunY = 300;
+      let tm = 0;
+      const drawClouds = i => { for (const c of clouds) if (c.layer === i) {
+        const cw = 300 * c.sc, span = w + cw, x = ((c.x + tm * c.sp) % span) - cw;
+        g.globalAlpha = c.a; g.drawImage(c.s, x, c.y, cw, 110 * c.sc);
+      } g.globalAlpha = 1; };
+      const drawMist = i => { for (const m of mists) if (m.layer === i) {
+        const mw = 400 * m.sc, span = w + mw, x = ((m.x + tm * m.sp) % span) - mw + Math.sin(tm * 0.2 + m.x) * 10;
+        g.globalAlpha = m.a; g.drawImage(mist, x, m.y - 60 * m.sc * 0.8, mw, 120 * m.sc * 0.8 * 1.6);
+      } g.globalAlpha = 1; };
+      const drawBirds = () => { g.strokeStyle = 'rgba(40,40,60,0.8)'; g.lineWidth = 1.2; g.lineCap = 'round';
+        for (const b of birds) { const x = ((b.x + tm * b.v) % (w + 60)) - 30, y = b.y + Math.sin(tm * 0.6 + b.ph) * 8, f = Math.sin(tm * 7 + b.ph) * 4 * b.s;
+          g.beginPath(); g.moveTo(x - 7 * b.s, y - f); g.quadraticCurveTo(x - 3 * b.s, y - 4 * b.s + f * .3, x, y); g.quadraticCurveTo(x + 3 * b.s, y - 4 * b.s + f * .3, x + 7 * b.s, y - f); g.stroke(); } };
+      const drawRainFar = dt => { g.strokeStyle = 'rgb(190,205,225)'; g.lineWidth = 0.8;
+        for (const d of far) { d.y += d.v * dt; d.x -= d.v * 0.18 * dt; if (d.y > h) { d.y -= h + 20; d.x = R() * (w + 60); } if (d.x < -20) d.x += w + 40;
+          g.globalAlpha = d.a; g.beginPath(); g.moveTo(d.x, d.y); g.lineTo(d.x + d.l * 0.18, d.y - d.l); g.stroke(); } g.globalAlpha = 1; };
+      const drawRainNear = dt => { g.strokeStyle = 'rgb(215,228,245)'; g.lineWidth = 1.4;
+        for (const d of near) { d.y += d.v * dt; d.x -= d.v * 0.18 * dt; if (d.y > h + 40) { d.y -= h + 80; d.x = R() * (w + 120); } if (d.x < -40) d.x += w + 80;
+          g.globalAlpha = d.a; g.beginPath(); g.moveTo(d.x, d.y); g.lineTo(d.x + d.l * 0.18, d.y - d.l); g.stroke(); } g.globalAlpha = 1; };
+      const drawSnow = (arr, dt, spr, sway) => { for (const d of arr) {
+        d.y += d.v * dt; if (d.y > h + 10) { d.y = -10; d.x = R() * w; }
+        const x = d.x + Math.sin(tm * 0.8 + d.ph) * sway; g.globalAlpha = d.a;
+        g.drawImage(spr, ((x + tm * 8) % w + w) % w - d.r * 2, d.y - d.r * 2, d.r * 4, d.r * 4); } g.globalAlpha = 1; };
+
+      loops.push((dt) => {
+        tm += dt;
+        g.drawImage(sky, 0, 0, w, h);
+        // 太阳
+        if (kind === 'sunny') {
+          g.globalCompositeOperation = 'lighter';
+          let gr = g.createRadialGradient(sunX, sunY, 0, sunX, sunY, 300);
+          gr.addColorStop(0, 'rgba(255,225,160,0.75)'); gr.addColorStop(0.2, 'rgba(255,200,120,0.35)'); gr.addColorStop(1, 'rgba(255,170,90,0)');
+          g.fillStyle = gr; g.fillRect(0, 0, w, h);
+          // 光束
+          for (let k = 0; k < 7; k++) {
+            const a = -Math.PI * 0.95 + k * 0.38 + Math.sin(tm * 0.25 + k) * 0.03, wd = 0.07 + 0.02 * Math.sin(tm * 0.4 + k * 2);
+            g.fillStyle = `rgba(255,235,190,${0.06 + 0.025 * Math.sin(tm * 0.5 + k)})`;
+            g.beginPath(); g.moveTo(sunX, sunY); g.lineTo(sunX + Math.cos(a - wd) * 520, sunY + Math.sin(a - wd) * 520); g.lineTo(sunX + Math.cos(a + wd) * 520, sunY + Math.sin(a + wd) * 520); g.fill();
+          }
+          g.globalCompositeOperation = 'source-over';
+          gr = g.createRadialGradient(sunX, sunY, 0, sunX, sunY, 26 + Math.sin(tm) * 1.2);
+          gr.addColorStop(0, 'rgba(255,255,245,1)'); gr.addColorStop(0.7, 'rgba(255,244,200,1)'); gr.addColorStop(1, 'rgba(255,230,170,0)');
+          g.fillStyle = gr; g.beginPath(); g.arc(sunX, sunY, 28, 0, TAU); g.fill();
+        }
+        if (kind === 'rain') { // 乌云压顶的闪烁天光
+          const fl = 0.04 + 0.03 * Math.sin(tm * 0.7); g.fillStyle = `rgba(150,170,200,${fl})`; g.fillRect(0, 150, w, 250);
+        }
+        for (let i = 0; i < 5; i++) {
+          drawClouds(i);
+          if (i === 1 && kind === 'sunny') drawBirds();
+          // 层本体：x 平移 + y 呼吸
+          const off = (tm * SPEED[i]) % W, by = Math.sin(tm * 0.35 + i * 0.9) * (0.6 + i * 0.5) + (i === 4 ? 0 : 0);
+          const x0 = -off;
+          g.drawImage(layers[i], x0, by, W, TH); g.drawImage(layers[i], x0 + W, by, W, TH);
+          drawMist(i);
+          if (i === 1) { if (kind === 'snow') drawSnow(far, dt, flakeS, 6); if (kind === 'rain') drawRainFar(dt); }
+        }
+        drawClouds(5); drawMist(5);
+        if (kind === 'sunny') { // 前景暖色逆光
+          g.globalCompositeOperation = 'lighter'; const gr = g.createLinearGradient(0, 300, 0, 560);
+          gr.addColorStop(0, 'rgba(255,170,90,0.0)'); gr.addColorStop(1, 'rgba(255,150,70,0.10)'); g.fillStyle = gr; g.fillRect(0, 300, w, 260); g.globalCompositeOperation = 'source-over';
+        }
+        if (kind === 'rain') drawRainNear(dt);
+        if (kind === 'snow') drawSnow(near, dt, flakeB, 14);
+        // 文字可读性：上部与列表区压暗
+        const dg = g.createLinearGradient(0, 0, 0, 380);
+        const dk = kind === 'snow' ? '25,40,70' : kind === 'sunny' ? '20,40,80' : '5,10,20';
+        const a0 = kind === 'snow' ? 0.5 : kind === 'sunny' ? 0.38 : 0.3;
+        dg.addColorStop(0, `rgba(${dk},${a0})`); dg.addColorStop(0.55, `rgba(${dk},${a0 * 0.85})`); dg.addColorStop(1, `rgba(${dk},0)`);
+        g.fillStyle = dg; g.fillRect(0, 0, w, 380);
+        const vg = g.createRadialGradient(w / 2, h * 0.55, 150, w / 2, h * 0.55, 420);
+        vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,0.28)'); g.fillStyle = vg; g.fillRect(0, 0, w, h);
+      });
+      startLoop();
+    },
+  };
+})();
+</script>
+<script src="../_shared/frame.js"></script>
+</body></html>

@@ -1,0 +1,231 @@
+<!doctype html><html><head><meta charset="utf-8">
+<link rel="stylesheet" href="../_shared/frame.css">
+</head><body>
+<script type="module">
+const VS = `#version 300 es
+in vec2 p; void main(){ gl_Position = vec4(p,0.,1.); }`;
+
+const FS = `#version 300 es
+precision highp float;
+precision highp sampler3D;
+uniform sampler3D uNoise;
+uniform vec2 uRes;
+uniform float uTime;
+uniform int uKind;          // 0 sunny 1 cloudy 2 rain 3 snow
+uniform float uSeed;
+out vec4 o;
+#define S(a,b,t) smoothstep(a,b,t)
+
+// per-kind parameters (set in main)
+float COVER, DENS, SUNI, PITCH, YLO, YHI, WIND;
+vec3 SKYTOP, SKYHOR, CLOUDAMB, SUNCOL;
+vec3 SUNDIR;
+
+float hash12(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+
+float noise3(vec3 p){ return texture(uNoise,p).r; }
+
+float density(vec3 pos,float t,bool detail){
+  float h=(pos.y-YLO)/(YHI-YLO);
+  vec3 p=pos*.11+vec3(t*WIND,0.,t*WIND*.4)+vec3(uSeed,0.,0.);
+  float d=noise3(p);
+  // cumulus: flat base, rounded top
+  float prof=S(0.,.12,h)*S(1.,.55,h);
+  d=d*1.15+ (prof-.5)*.35;
+  if(detail){ d-= (noise3(p*3.7+vec3(0.,t*.01,0.))-.35)*.45; }
+  return clamp((d-COVER)*DENS,0.,1.)*prof*1.0;
+}
+
+float phaseHG(float c,float g){ float g2=g*g; return (1.-g2)/(4.*3.14159*pow(1.+g2-2.*g*c,1.5)); }
+
+float rainLayer(vec2 uv,float t,float cols,float speed){
+  uv.x+=uv.y*.18;
+  float id=floor(uv.x*cols);
+  float h=hash12(vec2(id,3.));
+  float f=fract(uv.x*cols)-.5;
+  float y=fract(uv.y*2.2+t*speed+h*7.);
+  float line=S(.10,.0,abs(f-(h-.5)*.5));
+  return line*S(0.,.03,y)*S(.28,.0,y)*step(.4,hash12(vec2(id,9.)));
+}
+float snowLayer(vec2 uv,float t,float scale,float speed,float sz){
+  uv*=scale; uv.y+=t*speed; uv.x+=sin(t*.5+uv.y*.8)*.3;
+  vec2 id=floor(uv); vec2 f=fract(uv)-.5;
+  float h=hash12(id), h2=hash12(id+7.3);
+  vec2 p=vec2(h-.5,h2-.5)*.6;
+  return S(sz,sz*.6,length(f-p))*step(.4,hash12(id+2.1));
+}
+
+void main(){
+  vec2 frag=gl_FragCoord.xy;
+  vec2 uv=(frag-.5*uRes)/uRes.y;
+  float T=uTime;
+
+  if(uKind==0){ COVER=.60; DENS=18.; SUNI=4.5; PITCH=.5; YLO=1.8; YHI=4.2; WIND=.03;
+    SKYTOP=vec3(.04,.22,.70); SKYHOR=vec3(.55,.76,.96); CLOUDAMB=vec3(.30,.44,.70); SUNCOL=vec3(1.,.93,.78); SUNDIR=normalize(vec3(.30,.50,.80)); }
+  if(uKind==1){ COVER=.40; DENS=12.; SUNI=3.0; PITCH=.5; YLO=1.5; YHI=4.6; WIND=.05;
+    SKYTOP=vec3(.32,.40,.52); SKYHOR=vec3(.66,.72,.78); CLOUDAMB=vec3(.50,.56,.66); SUNCOL=vec3(1.,.95,.88); SUNDIR=normalize(vec3(.4,.5,.6)); }
+  if(uKind==2){ COVER=.34; DENS=14.; SUNI=.6; PITCH=.5; YLO=1.0; YHI=3.6; WIND=.08;
+    SKYTOP=vec3(.13,.15,.19); SKYHOR=vec3(.30,.33,.37); CLOUDAMB=vec3(.20,.23,.28); SUNCOL=vec3(.8,.85,.95); SUNDIR=normalize(vec3(.3,.5,.6)); }
+  if(uKind==3){ COVER=.38; DENS=12.; SUNI=1.3; PITCH=.5; YLO=1.4; YHI=4.4; WIND=.035;
+    SKYTOP=vec3(.42,.48,.56); SKYHOR=vec3(.78,.82,.88); CLOUDAMB=vec3(.58,.64,.74); SUNCOL=vec3(.95,.97,1.); SUNDIR=normalize(vec3(.4,.5,.6)); }
+
+  // camera
+  float cp=cos(PITCH), sp=sin(PITCH);
+  vec3 rd=normalize(vec3(uv.x, uv.y*cp+ sp*1.25, cp*1.25 - uv.y*sp));
+  rd=normalize(vec3(uv.x, uv.y*cp+sp*1.3, 1.3*cp-uv.y*sp));
+
+  float sdot=max(dot(rd,SUNDIR),0.);
+  // sky
+  float hh=clamp(rd.y,0.,1.);
+  vec3 sky=mix(SKYHOR,SKYTOP,pow(hh,.55));
+  float sunVis=(uKind==0)?1.:(uKind==1?.25:0.);
+  sky+=SUNCOL*(pow(sdot,8.)*.45+pow(sdot,64.)*.9)*sunVis*(uKind==0?1.:.5);
+  if(uKind==0) sky+=SUNCOL*S(.9985,.9995,sdot)*5.;
+  vec3 col=sky;
+
+  if(rd.y>.015){
+    float t0=YLO/rd.y, t1=YHI/rd.y;
+    float tmax=min(t1,t0+16.);
+    const int NS=30;
+    float dt=(tmax-t0)/float(NS);
+    float jit=fract(sin(dot(frag,vec2(12.9898,78.233)))*43758.5453+T*0.);
+    float tt=t0+dt*jit;
+    float trans=1.;
+    vec3 acc=vec3(0.);
+    float cosA=dot(rd,SUNDIR);
+    float ph=mix(phaseHG(cosA,.15),phaseHG(cosA,.78),.5)*4.*3.14159*.45+.55; // forward-scatter silver lining
+    for(int i=0;i<NS;i++){
+      vec3 pos=rd*tt;
+      float d=density(pos,T,false);
+      if(d>.002){
+        d=density(pos,T,true);
+        if(d>.002){
+          float ls=0.;
+          for(int j=1;j<=4;j++){
+            vec3 lp=pos+SUNDIR*float(j)*.7;
+            ls+=density(lp,T,false);
+          }
+          float h=(pos.y-YLO)/(YHI-YLO);
+          float beer=exp(-ls*2.0);
+          float powder=1.-exp(-d*5.);
+          vec3 direct=SUNCOL*SUNI*beer*mix(1.,powder,.6)*ph;
+          vec3 amb=CLOUDAMB*mix(.55,1.15,h);
+          vec3 lum=direct+amb;
+          float ext=d*dt*1.3;
+          float a=1.-exp(-ext);
+          acc+=trans*a*lum;
+          trans*=1.-a;
+          if(trans<.03) break;
+        }
+      }
+      tt+=dt;
+    }
+    // distance fog toward horizon colour
+    float fog=exp(-(t0)*.045);
+    vec3 horizon=mix(SKYHOR,vec3(dot(SKYHOR,vec3(.33))),.0);
+    vec3 cloudCol=acc;
+    float cov=1.-trans;
+    // blend fogged: far clouds fade into the haze
+    cloudCol=mix(horizon*cov*1.0,cloudCol,fog);
+    col=col*(1.-cov*fog)+cloudCol*(1.0);
+    
+  }
+  // horizon haze
+  float hz=S(.12,.0,rd.y);
+  col=mix(col,SKYHOR*(uKind==2?.9:1.05),hz*.8);
+
+  // weather particles in screen space
+  vec2 uvs=vec2(uv.x,-uv.y);
+  if(uKind==2){
+    float r=rainLayer(uvs,T,90.,1.6)*.6+rainLayer(uvs+.37,T,140.,2.2)*.5+rainLayer(uvs+.71,T,60.,1.1)*.8;
+    col+=vec3(.7,.78,.9)*r*.5;
+    col=mix(col,col*vec3(.9,.95,1.),.3);
+  }
+  if(uKind==3){
+    float sn=snowLayer(uvs,T,5.,.5,.14)*.6+snowLayer(uvs+4.,T,10.,.7,.13)*.85+snowLayer(uvs+9.,T,20.,.9,.12)*1.0;
+    col+=vec3(.9,.95,1.)*sn;
+  }
+
+  // tone map + readability
+  col=1.-exp(-col*(uKind==0?1.5:1.25));
+  col=pow(col,vec3(.9));
+  vec2 q=frag/uRes;
+  float shade=.78-.12*S(.55,1.,q.y);
+  if(uKind==0) shade=.92;
+  col*=shade;
+  col*=1.-.22*S(.45,.95,length((q-.5)*vec2(1.,.8)));
+  o=vec4(clamp(col,0.,1.),1.);
+}`;
+
+// ---- 3D tileable value-noise fbm texture (shared across panels) ----
+let noiseData;
+function makeNoise(N) {
+  if (noiseData) return noiseData;
+  const data = new Uint8Array(N * N * N);
+  const oct = [[4, .5], [8, .27], [16, .15], [32, .08]];
+  const lat = oct.map(([g]) => { const a = new Float32Array(g * g * g); let s = g * 7919 + 13;
+    for (let i = 0; i < a.length; i++) { s = (s * 1664525 + 1013904223) >>> 0; a[i] = s / 4294967296; } return a; });
+  const sm = t => t * t * (3 - 2 * t);
+  for (let z = 0; z < N; z++) for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    let v = 0;
+    for (let o = 0; o < oct.length; o++) {
+      const g = oct[o][0], a = lat[o];
+      const fx = x / N * g, fy = y / N * g, fz = z / N * g;
+      const x0 = Math.floor(fx), y0 = Math.floor(fy), z0 = Math.floor(fz);
+      const tx = sm(fx - x0), ty = sm(fy - y0), tz = sm(fz - z0);
+      const x1 = (x0 + 1) % g, y1 = (y0 + 1) % g, z1 = (z0 + 1) % g;
+      const X0 = x0 % g, Y0 = y0 % g, Z0 = z0 % g;
+      const L = (i, j, k) => a[(k * g + j) * g + i];
+      const c00 = L(X0, Y0, Z0) * (1 - tx) + L(x1, Y0, Z0) * tx;
+      const c10 = L(X0, y1, Z0) * (1 - tx) + L(x1, y1, Z0) * tx;
+      const c01 = L(X0, Y0, z1) * (1 - tx) + L(x1, Y0, z1) * tx;
+      const c11 = L(X0, y1, z1) * (1 - tx) + L(x1, y1, z1) * tx;
+      v += ((c00 * (1 - ty) + c10 * ty) * (1 - tz) + (c01 * (1 - ty) + c11 * ty) * tz) * oct[o][1];
+    }
+    data[(z * N + y) * N + x] = Math.min(255, Math.max(0, ((v - .5) * 1.7 + .5) * 255));
+  }
+  return (noiseData = data);
+}
+
+const KIND = { sunny: 0, cloudy: 1, rain: 2, snow: 3 };
+const SEED = { sunny: .13, cloudy: .4, rain: .7, snow: .9 };
+let frames = 0, fpsStarted = false;
+const SCALE = 0.6;
+
+window.DEMO = {
+  name: '02 体积云（WebGL 光线步进 / 0.6x 内部分辨率）',
+  async mount(el, kind, { w, h }) {
+    const N = 64, data = makeNoise(N);
+    const cv = document.createElement('canvas');
+    cv.width = Math.round(w * SCALE); cv.height = Math.round(h * SCALE);
+    cv.style.width = w + 'px'; cv.style.height = h + 'px';
+    el.appendChild(cv);
+    const gl = cv.getContext('webgl2', { antialias: false, alpha: false });
+    const mk = (t, s) => { const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x);
+      if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(x)); return x; };
+    const pr = gl.createProgram();
+    gl.attachShader(pr, mk(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, mk(gl.FRAGMENT_SHADER, FS));
+    gl.linkProgram(pr); gl.useProgram(pr);
+    if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) console.error(gl.getProgramInfoLog(pr));
+    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(pr, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_3D, tex);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, N, N, N, 0, gl.RED, gl.UNSIGNED_BYTE, data);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R]) gl.texParameteri(gl.TEXTURE_3D, k, gl.REPEAT);
+    const u = n => gl.getUniformLocation(pr, n);
+    gl.viewport(0, 0, cv.width, cv.height);
+    gl.uniform2f(u('uRes'), cv.width, cv.height);
+    gl.uniform1i(u('uKind'), KIND[kind]); gl.uniform1f(u('uSeed'), SEED[kind]); gl.uniform1i(u('uNoise'), 0);
+    const uT = u('uTime'); const t0 = performance.now();
+    const frame = () => { gl.uniform1f(uT, (performance.now() - t0) / 1000 + 5); gl.drawArrays(gl.TRIANGLES, 0, 3); frames++; requestAnimationFrame(frame); };
+    requestAnimationFrame(frame);
+    if (!fpsStarted) { fpsStarted = true; setTimeout(() => { frames = 0; const s = performance.now();
+      setTimeout(() => console.log('FPS ' + (frames / 4 / ((performance.now() - s) / 1000)).toFixed(1) + ' (per panel)'), 3000); }, 1500); }
+  }
+};
+</script>
+<script src="../_shared/frame.js"></script>
+</body></html>

@@ -1,0 +1,108 @@
+<!doctype html><html><head><meta charset="utf-8">
+<link rel="stylesheet" href="../_shared/frame.css">
+<script type="importmap">{"imports":{"three":"../../node_modules/three/build/three.module.js","three/addons/":"../../node_modules/three/examples/jsm/"}}</script>
+</head><body>
+<script type="module">
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+const BG = {
+  sunny:  'linear-gradient(180deg,#3f8fe8 0%,#79b8f2 55%,#f7c98a 100%)',
+  cloudy: 'linear-gradient(180deg,#59708f 0%,#8499b3 60%,#aab8c9 100%)',
+  rain:   'linear-gradient(180deg,#1c2c52 0%,#33497a 60%,#4a6396 100%)',
+  snow:   'linear-gradient(180deg,#6f9fcf 0%,#a9c9e6 60%,#dbeaf7 100%)',
+};
+const clay = (color, o = {}) => new THREE.MeshPhysicalMaterial({
+  color, roughness: .55, metalness: 0, clearcoat: .25, clearcoatRoughness: .5,
+  sheen: .35, sheenRoughness: .5, sheenColor: new THREE.Color(color).lerp(new THREE.Color('#fff'), .5), ...o });
+
+function blobShadow(w, h, op) {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const x = c.getContext('2d'), g = x.createRadialGradient(64, 64, 0, 64, 64, 64);
+  g.addColorStop(0, `rgba(10,20,50,${op})`); g.addColorStop(1, 'rgba(10,20,50,0)');
+  x.fillStyle = g; x.fillRect(0, 0, 128, 128);
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false }));
+  m.rotation.x = -Math.PI / 2; return m;
+}
+function cloud(color) {
+  const g = new THREE.Group(), m = clay(color);
+  [[-.85, 0, 0, .55], [-.25, .25, 0, .8], [.5, .15, 0, .68], [1.1, -.05, 0, .46], [.1, .05, .45, .55], [-.5, -.05, .4, .45]]
+    .forEach(([x, y, z, r]) => { const s = new THREE.Mesh(new THREE.SphereGeometry(r, 48, 32), m); s.position.set(x, y, z); g.add(s); });
+  const base = new THREE.Mesh(new THREE.CapsuleGeometry(.42, 1.5, 16, 32), m);
+  base.rotation.z = Math.PI / 2; base.position.set(.12, -.25, 0); g.add(base);
+  return g;
+}
+function sun() {
+  const g = new THREE.Group();
+  const core = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 48), clay("#ffb41f", { emissive: '#ff9a1a', emissiveIntensity: .12 }));
+  g.add(core);
+  const rays = new THREE.Group(); g.add(rays);
+  const rm = clay("#ff9d1a", { emissive: '#ff8a10', emissiveIntensity: .1 });
+  for (let i = 0; i < 12; i++) {
+    const a = i / 12 * Math.PI * 2, r = new THREE.Mesh(new THREE.CapsuleGeometry(.12, .3, 8, 16), rm);
+    r.position.set(Math.cos(a) * 1.55, Math.sin(a) * 1.55, 0); r.rotation.z = a - Math.PI / 2; rays.add(r);
+  }
+  g.userData.rays = rays; return g;
+}
+function flake(m) {
+  const g = new THREE.Group();
+  for (let i = 0; i < 3; i++) { const b = new THREE.Mesh(new THREE.CapsuleGeometry(.05, .3, 6, 10), m); b.rotation.z = i * Math.PI / 3; g.add(b); }
+  return g;
+}
+
+window.DEMO = { name: '08 黏土 / 软 3D · three.js', mount(el, kind, { w, h }) {
+  el.style.background = BG[kind];
+  const r = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  r.setPixelRatio(Math.min(devicePixelRatio, 2)); r.setSize(w, h);
+  r.toneMapping = THREE.ACESFilmicToneMapping; r.toneMappingExposure = .85;
+  el.appendChild(r.domElement);
+  const scene = new THREE.Scene();
+  scene.environment = new THREE.PMREMGenerator(r).fromScene(new RoomEnvironment(), .04).texture;
+  scene.environmentIntensity = .75;
+  const cam = new THREE.PerspectiveCamera(30, w / h, .1, 50);
+  cam.position.set(0, 0, 11); cam.lookAt(0, 0, 0);
+  const key = new THREE.DirectionalLight("#fff4e0", 1.8); key.position.set(-3, 5, 6); scene.add(key);
+  scene.add(new THREE.HemisphereLight('#cfe4ff', '#e8b890', .8));
+  const rim = new THREE.DirectionalLight('#9cc4ff', 1.2); rim.position.set(4, 1, -4); scene.add(rim);
+
+  const root = new THREE.Group(); root.scale.setScalar(kind === "cloudy" ? .68 : .58); scene.add(root);
+  const upd = [];
+  const white = kind === 'rain' ? '#e3ebf7' : kind === 'cloudy' ? '#f1f4f9' : '#ffffff';
+  if (kind === 'sunny') { const s = sun(); s.scale.setScalar(1); root.add(s); upd.push(t => { s.userData.rays.rotation.z = t * .25; }); }
+  else if (kind === 'cloudy') {
+    const a = cloud(white); a.position.set(.2, .35, 0); root.add(a);
+    const b = cloud('#cfd9e8'); b.scale.setScalar(.6); b.position.set(-1.2, -.95, 1.2); root.add(b);
+  } else {
+    const c = cloud(white); c.position.y = .35; root.add(c);
+    if (kind === 'rain') {
+      const dm = clay('#6fb6ff', { clearcoat: 1, clearcoatRoughness: .1, roughness: .3, emissive: '#3b8cff', emissiveIntensity: .25 });
+      const ds = [];
+      for (let i = 0; i < 9; i++) { const d = new THREE.Mesh(new THREE.CapsuleGeometry(.1, .32, 8, 14), dm); d.userData = { x: -1.3 + i * .33 + (i % 2) * .1, ph: i * .37, z: (i % 3 - 1) * .3 }; root.add(d); ds.push(d); }
+      upd.push(t => ds.forEach(d => { const k = ((t * .55 + d.userData.ph) % 1); d.position.set(d.userData.x - k * .25, -.75 - k * 1.2, d.userData.z); d.rotation.z = .15; d.scale.setScalar(Math.sin(Math.min(k * 6, 1) * Math.PI / 2) * (1 - Math.max(0, k - .8) * 5)); }));
+    } else {
+      const sm = clay('#ffffff', { emissive: '#bcd8ff', emissiveIntensity: .25 });
+      const fs = [];
+      for (let i = 0; i < 9; i++) {
+        const o = i % 3 === 0 ? flake(sm) : new THREE.Mesh(new THREE.SphereGeometry(.1 + (i % 2) * .05, 24, 16), sm);
+        o.userData = { x: -1.3 + i * .33, ph: i * .31, z: (i % 3 - 1) * .3 }; root.add(o); fs.push(o);
+      }
+      upd.push(t => fs.forEach(o => { const k = ((t * .18 + o.userData.ph) % 1); o.position.set(o.userData.x + Math.sin(t + o.userData.ph * 9) * .15, -.75 - k * 1.2, o.userData.z); o.rotation.z = t * .6 + o.userData.ph; o.scale.setScalar(Math.min(k * 6, 1) * (1 - Math.max(0, k - .85) * 6.6)); }));
+    }
+  }
+  const sh = blobShadow(4.4, 1.4, .3); sh.position.set(0, -2.75, 0); scene.add(sh);
+  const t0 = performance.now() / 1000 + Math.random() * 5;
+  const loop = () => {
+    const t = performance.now() / 1000 - t0 + 5;
+    root.position.y = (kind === "sunny" ? -1.75 : kind === "cloudy" ? -1.8 : -1.6) + Math.sin(t * 1.1) * .14;
+    root.rotation.y = Math.sin(t * .5) * .45;
+    root.rotation.x = Math.sin(t * .7) * .04;
+    sh.scale.setScalar(1 - Math.sin(t * 1.1) * .05);
+    upd.forEach(f => f(t));
+    r.render(scene, cam); requestAnimationFrame(loop);
+  };
+  loop();
+  if (kind === 'sunny') { let n = 0; const s = performance.now(); const f = () => { n++; const d = performance.now() - s; if (d >= 3000) return console.log('FPS ' + (n * 1000 / d).toFixed(1)); requestAnimationFrame(f); }; requestAnimationFrame(f); }
+}};
+</script>
+<script src="../_shared/frame.js"></script>
+</body></html>

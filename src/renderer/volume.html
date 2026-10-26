@@ -1,0 +1,502 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>音量</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:transparent}
+body{font-family:"Segoe UI Variable","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;color:#fff;user-select:none;cursor:default}
+/* 水滴、水滩、玻璃瓶、水、水珠全由 WebGL 画（折射截下来的桌面），瓶里不放数字和图标 */
+#gl{position:fixed;inset:0;width:100%;height:100%}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<script id="fs" type="x-shader/x-fragment">
+precision highp float;
+#define MAXP 48
+uniform sampler2D uBg;      // 截下来的桌面
+uniform sampler2D uWave;    // 水面起伏，一行 128 个点，0.5 = 平
+uniform float uHasBg;
+uniform vec2  uRes;         // 画布物理像素
+uniform vec2  uBgOrg;       // 截图左上角在窗口物理坐标里的位置（自上而下）
+uniform vec2  uBgSize;
+// 主体（水滴 / 瓶子，同一个圆角矩形：半宽 = 半高 = 圆角时就是圆）。全部 gl 坐标（自下而上）、物理像素
+uniform vec2  uCenter, uHalf;
+uniform float uRadius;
+uniform float uNeck;        // 水滴刚冒出来时连着屏幕上沿的那段「颈」的半径，0 = 没有
+uniform float uNeckTop;
+uniform float uLens;        // 1 = 整颗是水滴（透镜），0 = 玻璃瓶
+uniform float uThick, uRefract, uCA, uTint, uAlpha, uDpr, uWall;
+uniform float uWater;       // 瓶里有没有水（水滴阶段 0）
+uniform float uSurf;        // 平均水面 y
+uniform float uAmp;         // 水面起伏 ±1 对应的像素
+uniform float uTime, uStir, uMuted, uHover;
+// 粒子：xy 位置，z 半径，w 类型（0 飞溅的水珠 / 1 挂在玻璃上的水珠 / 2 水里的气泡）
+uniform vec4  uP[MAXP];
+uniform int   uPN;
+
+float sdRoundBox(vec2 p, vec2 b, float r) {
+  vec2 q = abs(p) - b + r;
+  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+float sdSeg(vec2 p, vec2 a, vec2 b, float r) {
+  vec2 pa = p - a, ba = b - a;
+  float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-4), 0.0, 1.0);
+  return length(pa - ba * h) - r;
+}
+float smin(float a, float b, float k) {
+  float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+  return mix(b, a, h) - k * h * (1.0 - h);
+}
+float body(vec2 f) {
+  float d = sdRoundBox(f - uCenter, uHalf, uRadius);
+  if (uNeck > 0.05) d = smin(d, sdSeg(f, vec2(uCenter.x, uNeckTop), uCenter, uNeck), 6.0 * uDpr);
+  return d;
+}
+vec3 bg(vec2 frag) {
+  vec2 sp = vec2(frag.x, uRes.y - frag.y);
+  return texture2D(uBg, (sp - uBgOrg) / uBgSize).rgb;
+}
+vec3 bgCA(vec2 frag, vec2 off) {
+  if (uHasBg < 0.5) return vec3(0.16, 0.17, 0.2);   // 截图失败：退化成深色玻璃
+  return vec3(bg(frag + off * (1.0 + uCA)).r, bg(frag + off).g, bg(frag + off * (1.0 - uCA)).b);
+}
+// 一颗水（水滴 / 水珠）当透镜看：背后的东西缩小倒过来，边缘暗，左上一个高光点，右下一弯聚光
+vec3 lens(vec2 frag, vec2 rel, vec2 rn, float scale) {
+  float nn = min(dot(rn, rn), 1.0);
+  vec3 c = bgCA(frag, -rel * 1.65) * 0.88 + vec3(0.02, 0.05, 0.07);
+  c *= 1.0 - 0.62 * pow(nn, 2.2);
+  c += 0.95 * exp(-dot(rn - vec2(-0.36, 0.44), rn - vec2(-0.36, 0.44)) * 34.0);
+  c += vec3(0.75, 0.92, 1.0) * 0.38 * exp(-dot(rn - vec2(0.16, -0.6), rn - vec2(0.16, -0.6)) * 12.0);
+  return c;
+}
+
+float surfY(float x) {
+  float x0 = uCenter.x - uHalf.x, w = uHalf.x * 2.0, u = (x - x0) / w;
+  float h = texture2D(uWave, vec2(clamp(u, 0.0, 1.0), 0.5)).r * 2.0 - 1.0;
+  float wall = min(x - x0, x0 + w - x) - uWall;
+  // 弯月面：水贴着玻璃壁往上爬一点
+  return uSurf + h * uAmp + 3.5 * uDpr * exp(-max(wall, 0.0) / (3.5 * uDpr));
+}
+
+// 水底焦散（迭代正弦网），返回 0~1
+float caustic(vec2 uv, float t) {
+  vec2 p = mod(uv * 6.2831, 6.2831) - 250.0;
+  vec2 i = p; float c = 1.0, inten = 0.005;
+  for (int n = 0; n < 4; n++) {
+    float tt = t * (1.0 - (3.5 / float(n + 1)));
+    i = p + vec2(cos(tt - i.x) + sin(tt + i.y), sin(tt - i.y) + cos(tt + i.x));
+    c += 1.0 / length(vec2(p.x / (sin(i.x + tt) / inten), p.y / (cos(i.y + tt) / inten)));
+  }
+  c /= 4.0; c = 1.17 - pow(c, 1.4);
+  return clamp(pow(abs(c), 8.0), 0.0, 1.0);
+}
+
+void main() {
+  vec2 frag = gl_FragCoord.xy;
+  vec2 p = frag - uCenter;
+  float d = body(frag);
+
+  // 粒子可能飞出瓶子（溅起来的水珠），所以先不急着在外面 return
+  vec3 col = vec3(0.0);
+  float alpha = smoothstep(1.5, -1.5, d);
+
+  if (d < 1.5) {
+    float e = 1.0;
+    vec2 g = normalize(vec2(body(frag + vec2(e, 0.0)) - body(frag - vec2(e, 0.0)),
+                            body(frag + vec2(0.0, e)) - body(frag - vec2(0.0, e))) + 1e-6);
+    float t = clamp(-d / uThick, 0.0, 1.0);
+    float bend = pow(1.0 - t, 3.0);
+
+    // ---- 玻璃瓶 ----
+    vec3 bottle = vec3(0.0);
+    if (uLens < 0.999) {
+      float xn = p.x / max(uHalf.x, 1.0);
+      // 圆柱瓶身：背后的东西横向略放大；边缘斜面按 Claude Code 外壳的折射弯光 + 色散
+      vec2 off = g * bend * uRefract + vec2(-p.x * 0.10, 0.0);
+      float sy = surfY(frag.x);
+      float depth = sy - frag.y;
+      bool inWater = uWater > 0.5 && depth > 0.0 && d < -uWall;
+      if (inWater) {
+        float slope = (surfY(frag.x + 2.0 * uDpr) - surfY(frag.x - 2.0 * uDpr)) / (4.0 * uDpr);
+        vec2 q = frag / uDpr;
+        float dn = depth / uDpr;
+        // 水体晃动折射：两组反向流动的正弦叠加，越搅越强；水面附近再按水面坡度弯一下
+        vec2 wob = vec2(sin(q.y * 0.13 + uTime * 2.1) + sin(q.x * 0.09 - uTime * 1.5),
+                        cos(q.x * 0.11 + uTime * 1.8) + sin(q.y * 0.07 - uTime * 1.1)) * (1.0 + 2.6 * uStir) * uDpr;
+        vec2 woff = off * 1.3 + vec2(-p.x * 0.18, 0.0) + wob + vec2(slope * 22.0 * uDpr, 0.0) * exp(-dn / 12.0);
+        vec3 seen = bgCA(frag, woff);
+        // 越深越蓝越暗（比尔-朗伯：红光衰减最快）
+        vec3 absorb = exp(-vec3(0.016, 0.006, 0.0036) * (dn + 22.0));
+        col = seen * absorb + vec3(0.02, 0.17, 0.32) * (1.0 - absorb) * 0.9;
+        col = mix(col, vec3(0.10, 0.48, 0.78), 0.18);
+        float cs = caustic(q * 0.014 + vec2(0.0, uTime * 0.02), uTime * (0.5 + 0.7 * uStir));
+        col += vec3(0.55, 0.85, 1.0) * cs * 0.34 * exp(-dn / 140.0);
+        // 水面正下方一层：从下往上看到的全反射亮带
+        col += vec3(0.75, 0.92, 1.0) * 0.24 * exp(-dn / 4.0);
+        col = mix(col, vec3(dot(col, vec3(0.299, 0.587, 0.114))) * 0.85, uMuted * 0.85);   // 静音：水变灰
+      } else {
+        col = bgCA(frag, off);
+        col = mix(col, vec3(0.0), clamp(uTint, 0.0, 1.0));
+      }
+      if (uWater > 0.5 && d < -uWall) col += vec3(0.85, 0.96, 1.0) * exp(-abs(depth) / (0.9 * uDpr)) * 0.55 * (1.0 - uMuted * 0.5);   // 液面那条亮线
+      // 圆柱玻璃的两条竖向反光
+      col += 0.12 * exp(-pow((xn + 0.62) * 9.0, 2.0)) + 0.06 * exp(-pow((xn - 0.74) * 14.0, 2.0));
+      vec3 L = normalize(vec3(-0.45, 0.75, 0.62));
+      vec3 N = normalize(vec3(g * bend * 1.7, 1.0));
+      col += pow(max(dot(N, L), 0.0), 22.0) * 0.5 * bend;
+      col += bend * 0.09;
+      bottle = col;
+    }
+    // ---- 水滴（透镜） ----
+    if (uLens > 0.001) {
+      vec2 rn = p / max(uHalf, vec2(1.0));
+      vec3 drop = lens(frag, p, rn, 1.0) * (1.0 + uHover * 0.12);
+      col = mix(bottle, drop, uLens);
+    }
+  }
+
+  // ---- 粒子 ----
+  for (int i = 0; i < MAXP; i++) {
+    if (i >= uPN) break;
+    vec4 P = uP[i];
+    vec2 dv = frag - P.xy;
+    float r = P.z, dl = length(dv);
+    if (dl > r + 1.5) continue;
+    float a = clamp(r - dl + 0.6, 0.0, 1.0);
+    vec2 rn = dv / r;
+    vec3 c;
+    if (P.w < 1.5) {
+      c = lens(frag, dv, rn, 1.0);
+      if (d > 0.0) alpha = max(alpha, a);   // 飞出瓶子的水珠
+    } else {
+      // 气泡：亮边、通透的芯、一个小高光
+      float nn = sqrt(min(dot(rn, rn), 1.0));
+      c = col + vec3(0.8, 0.95, 1.0) * (smoothstep(0.55, 1.0, nn) * 0.45 + 0.05)
+              + 0.7 * exp(-dot(rn - vec2(-0.35, 0.4), rn - vec2(-0.35, 0.4)) * 30.0);
+    }
+    col = mix(col, c, a);
+  }
+
+  if (alpha <= 0.002) {
+    // 外面：一圈很淡的投影，在亮背景上托住边缘
+    gl_FragColor = vec4(0.0, 0.0, 0.0, 0.16 * exp(-d / (uThick * 0.45)) * uAlpha * (1.0 - uLens * 0.5));
+    return;
+  }
+  gl_FragColor = vec4(col, alpha * uAlpha);
+}
+</script>
+<script>
+const $ = id => document.getElementById(id);
+const cv = $('gl');
+const MAXP = 48;
+let L = null, v = 0, muted = false, tint = 0.12, hoverDrop = false;
+
+/* ---------- WebGL ---------- */
+const gl = cv.getContext('webgl', { alpha: true, premultipliedAlpha: false, antialias: false });
+let prog, tex, waveTex, hasBg = 0, bgOrg = [0, 0], bgSize = [1, 1];
+const mkTex = () => {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  for (const [k, val] of [[gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR]])
+    gl.texParameteri(gl.TEXTURE_2D, k, val);
+  return t;
+};
+(function build() {
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+  prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, 'attribute vec2 aPos;void main(){gl_Position=vec4(aPos,0.0,1.0);}'));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, $('fs').text));
+  gl.linkProgram(prog); gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const a = gl.getAttribLocation(prog, 'aPos'); gl.enableVertexAttribArray(a); gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 0, 0);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  tex = mkTex(); waveTex = mkTex();
+})();
+const U = n => gl.getUniformLocation(prog, n);
+
+// 背景越亮，玻璃压得越暗（同 Claude Code 的 autoDarken：a = base + t*boost, t = clamp((L-.35)/.65)）
+function measureTint(img) {
+  const c = document.createElement('canvas'); c.width = 16; c.height = 32;
+  const x = c.getContext('2d', { willReadFrequently: true });
+  const dpr = devicePixelRatio, P = L.PANEL, kx = img.width / bgSize[0], ky = img.height / bgSize[1];
+  x.drawImage(img, (P.x * dpr - bgOrg[0]) * kx, (P.y * dpr - bgOrg[1]) * ky, P.w * dpr * kx, P.h * dpr * ky, 0, 0, 16, 32);
+  const d = x.getImageData(0, 0, 16, 32).data; let s = 0;
+  for (let i = 0; i < d.length; i += 4) s += (0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]) / 255;
+  const lum = s / (d.length / 4);
+  return 0.10 + Math.max(0, Math.min(1, (lum - 0.35) / 0.65)) * 0.42;
+}
+function loadBg(bg) {
+  return new Promise(res => {
+    if (!bg) { hasBg = 0; tint = 0.35; return res(); }
+    const img = new Image();
+    img.onload = () => {
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      hasBg = 1; bgOrg = bg.org; bgSize = bg.size;
+      try { tint = measureTint(img); } catch { tint = 0.2; }
+      res();
+    };
+    img.onerror = () => res();
+    img.src = bg.url;
+  });
+}
+
+/* ================= 水的物理（按真实尺度） =================
+ * 把瓶子当成宽 8cm 的玻璃瓶：1 DIP ≈ 0.67mm，重力 g = 9.81 m/s² 换算成 DIP/s²。
+ * 水面 = 瓶内的晃荡模态叠加 η(x) = Σ aₙ cos(nπx/w)（两侧是壁，cos 正好满足壁上斜率为 0）。
+ * 每个模态的频率用水波的色散关系：ω² = (g·k + σ/ρ·k³)·tanh(k·h)，k = nπ/w，h 是水深——
+ * 低阶是重力晃荡（约 3Hz），高阶小波纹由表面张力主导，晃动速度和真水一致。
+ * 阻尼随 n² 增大（粘性耗散 ∝ k²），所以大晃荡能晃好几下，小波纹一闪就没。 */
+const M_PER_DIP = 0.08 / 120;
+const GPX = 9.81 / M_PER_DIP;               // 重力，DIP/s²
+const SIGMA_RHO = 7.2e-5;                   // 水的表面张力 / 密度，m³/s²
+const NM = 18;
+const amp = new Float64Array(NM + 1), avel = new Float64Array(NM + 1), omg = new Float64Array(NM + 1);
+const WN = 128, waveBytes = new Uint8Array(WN * 4);
+const AMP_MAX = 24;                         // 水面起伏上限（DIP），也是传给 shader 的满量程
+let lv = 0, lvVel = 0, target = 0, stir = 0, splashX = 0.5, filmLevel = 0, spawnCd = 0;
+const parts = [];                           // {x,y,vx,vy,r,type,stick} 瓶内坐标：x 从瓶左壁，y 从瓶底往上，DIP
+
+const bottleW = () => L.PANEL.w;
+const innerH = () => L.PANEL.h - L.INSET * 2;
+const shape = (n, u0, sigma) => Math.exp(-Math.pow(n * Math.PI * sigma / bottleW(), 2) / 2) * Math.cos(n * Math.PI * u0);
+function eta(u) { let s = 0; for (let n = 1; n <= NM; n++) s += amp[n] * Math.cos(n * Math.PI * u); return Math.max(-AMP_MAX, Math.min(AMP_MAX, s)); }
+function etaVel(u) { let s = 0; for (let n = 1; n <= NM; n++) s += avel[n] * Math.cos(n * Math.PI * u); return s; }
+const surfLocal = x => L.INSET + innerH() * lv + eta(x / bottleW());
+// 在 u0 处给水面一个冲量（速度，DIP/s），sigma 越小越「尖」
+function kick(u0, speed, sigma = 6) { for (let n = 1; n <= NM; n++) avel[n] += speed * shape(n, u0, sigma) * 0.5; }
+function resetWater() {
+  amp.fill(0); avel.fill(0); parts.length = 0;
+  lv = 0; lvVel = 0; target = 0; stir = 0; filmLevel = 0;
+}
+function addPart(p) { if (parts.length >= MAXP) parts.splice(parts.findIndex(q => q.type === 1), 1); parts.push(p); }
+const rnd = (a, b) => a + Math.random() * (b - a);
+
+function physics(dt) {
+  const w = bottleW(), sub = Math.ceil(dt / (1 / 480)), h = dt / sub;
+  for (let s = 0; s < sub; s++) {
+    // 平均水位：临界阻尼追目标（手拖到哪，水跟到哪，不过冲）
+    const prev = lv, wl = 15;
+    lvVel += (wl * wl * (target - lv) - 2 * wl * lvVel) * h; lv += lvVel * h;
+    const dh = (lv - prev) * innerH();
+    // 进水 / 出水：在鼠标那里推一把水面（加水的地方先鼓起来，放水的地方先陷下去），再按色散关系传开
+    if (Math.abs(dh) > 1e-4) {
+      for (let n = 1; n <= NM; n++) avel[n] += dh * 9 * shape(n, splashX, 9);
+      stir = Math.min(1, stir + Math.abs(dh) * 0.02);
+    }
+    const depthM = Math.max(4, L.INSET + innerH() * lv) * M_PER_DIP;
+    for (let n = 1; n <= NM; n++) {
+      const k = n * Math.PI / w / M_PER_DIP;                     // 1/m
+      const o = Math.sqrt((9.81 * k + SIGMA_RHO * k * k * k) * Math.tanh(k * depthM));
+      const zeta = 0.012 + 0.0022 * n * n;
+      omg[n] = o;
+      avel[n] += (-o * o * amp[n] - 2 * zeta * o * avel[n]) * h;
+      amp[n] += avel[n] * h;
+    }
+  }
+  stir *= Math.exp(-dt / 0.9);
+
+  // 水面在鼠标那里冲得够快 → 溅起水珠；砸下去得够狠 → 卷进气泡
+  spawnCd -= dt;
+  const uS = etaVel(splashX);
+  if (spawnCd <= 0 && Math.abs(uS) > 85) {
+    spawnCd = 0.05;
+    const x0 = splashX * w, y0 = surfLocal(x0);
+    const nDrop = Math.min(3, 1 + Math.floor(Math.abs(uS) / 150));
+    for (let i = 0; i < nDrop; i++)
+      addPart({ type: 0, x: x0 + rnd(-6, 6), y: y0 + 1, vx: rnd(-260, 260), vy: rnd(380, 520) + Math.abs(uS) * rnd(0.6, 1.4), r: rnd(1.1, 2.6), apex: Math.random() < 0.55 });
+    if (uS < 0) for (let i = 0; i < 3; i++) addPart({ type: 2, x: x0 + rnd(-8, 8), y: y0 - rnd(6, 26), vx: 0, vy: rnd(150, 280), r: rnd(0.9, 2.2), ph: rnd(0, 6) });
+  }
+  // 水位往下走：玻璃上被水离开的那一截挂住零星水珠（挂壁）
+  const lvPx = innerH() * lv;
+  if (lvPx < filmLevel - 8) {
+    filmLevel = lvPx;
+    if (Math.random() < 0.4 && parts.filter(q => q.type === 1).length < 14) {
+      const nearWall = Math.random() < 0.5;
+      const x = nearWall ? (Math.random() < 0.5 ? rnd(5, 14) : w - rnd(5, 14)) : rnd(8, w - 8);
+      addPart({ type: 1, x, y: L.INSET + lvPx + rnd(2, 9), vx: 0, vy: 0, r: rnd(0.7, 1.7), stick: rnd(0.2, 1.5) });
+    }
+  } else if (lvPx > filmLevel) filmLevel = lvPx;
+
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    if (p.type === 0) {                          // 飞溅的水珠：真重力，抛物线
+      p.vy -= GPX * dt; p.x += p.vx * dt; p.y += p.vy * dt;
+      const wall = 4 + p.r;
+      if (p.x < wall || p.x > w - wall) { p.x = Math.max(wall, Math.min(w - wall, p.x)); p.type = 1; p.vx = p.vy = 0; p.stick = rnd(0.3, 2); continue; }   // 打到侧壁，挂住
+      if (p.apex && p.vy <= 0 && p.y > surfLocal(p.x) + 3) { p.type = 1; p.vx = p.vy = 0; p.stick = rnd(0.3, 2); continue; }   // 朝前飞的那些在最高点贴上前面的玻璃
+      if (p.y < surfLocal(p.x)) { kick(p.x / w, p.vy * 0.05 * p.r, 3); parts.splice(i, 1); continue; }   // 落回水里，砸出小涟漪
+      if (p.y > L.PANEL.h + 30) parts.splice(i, 1);
+    } else if (p.type === 1) {                   // 挂在玻璃上的水珠：小的粘住不动，大的走走停停往下滑
+      if (p.r > 2.0) {
+        p.stick -= dt;
+        if (p.stick <= 0) { p.vy = -(p.r - 2.0) * 22 * rnd(0.6, 1.4); if (Math.random() < dt * 1.5) p.stick = rnd(0.2, 0.9); }
+        else p.vy = 0;
+        p.y += p.vy * dt;
+      }
+      if (p.y - p.r < surfLocal(p.x)) { kick(p.x / w, -15 * p.r, 3); parts.splice(i, 1); continue; }   // 碰到水面被吸回去
+      for (let j = parts.length - 1; j >= 0; j--) {        // 碰到别的水珠就并成一颗（体积相加）
+        const q = parts[j];
+        if (j === i || q.type !== 1) continue;
+        if (Math.hypot(p.x - q.x, p.y - q.y) < (p.r + q.r) * 0.85) {
+          p.r = Math.cbrt(p.r ** 3 + q.r ** 3); p.x = (p.x + q.x) / 2; p.y = Math.min(p.y, q.y);
+          parts.splice(j, 1); if (j < i) i--;
+        }
+      }
+    } else {                                     // 气泡：终端速度上浮，左右轻摆，到水面破掉
+      p.ph += dt * 14; p.y += p.vy * dt; p.x += Math.sin(p.ph) * 18 * dt;
+      if (p.y + p.r >= surfLocal(p.x)) { kick(p.x / w, 25, 2.5); parts.splice(i, 1); }
+    }
+  }
+
+  for (let i = 0; i < WN; i++) {
+    const b = Math.round((eta(i / (WN - 1)) / AMP_MAX * 0.5 + 0.5) * 255);
+    waveBytes[i * 4] = Math.max(0, Math.min(255, b));
+  }
+  gl.bindTexture(gl.TEXTURE_2D, waveTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, WN, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, waveBytes);
+}
+
+/* ================= 形状：瓶子从屏幕顶边探出来 =================
+ * 瓶子永远是同一个尺寸，只是整只上下平移：dy = 0 是完全展开，dy 越负越往屏幕上沿外面藏。
+ * 窗口顶贴着屏幕顶，藏在上面的部分自然被窗口裁掉，看起来就是从屏幕边缘里伸出来的。
+ *   peek    路过顶边：只探出瓶底一截（PEEK px），能看见里面的水；鼠标移上去再往下探一点、水晃一下
+ *   open    点了：整只弹簧式滑下来
+ *   retract 探出来没人点 / hide 用完了：往上缩回屏幕外 */
+let G = null, stage = 'none', st0 = 0, from = null, hv = 0;
+const lerp = (a, b, t) => a + (b - a) * t;
+const clamp01 = t => Math.max(0, Math.min(1, t));
+const easeIn = t => t * t * t;
+// 欠阻尼弹簧：0→1，过冲约 6% 再回落
+const spring = t => t >= 1 ? 1 : 1 - Math.exp(-6.5 * t) * Math.cos(8.5 * t);
+const bottleAt = dy => { const P = L.PANEL; return { cx: P.x + P.w / 2, cy: P.y + P.h / 2 + dy, hx: P.w / 2, hy: P.h / 2, r: 30, neck: 0, lens: 0, a: 1, dy }; };
+const peekDy = () => L.PEEK - (L.PANEL.y + L.PANEL.h);          // 瓶底停在离屏幕顶 PEEK 的位置
+const outDy = () => -(L.PANEL.y + L.PANEL.h) - 24;              // 整只藏到屏幕上沿外（连阴影）
+
+function shapeAt(now) {
+  const t = now - st0;
+  if (stage === 'peek') {
+    const e = spring(clamp01(t / 520));
+    return bottleAt(lerp(outDy(), peekDy(), e) + hv * L.PEEK_HOVER);
+  }
+  if (stage === 'open') return bottleAt(lerp(from.dy, 0, spring(clamp01(t / 640))));
+  if (stage === 'panel') return bottleAt(0);
+  if (stage === 'retract' || stage === 'hide') return bottleAt(lerp(from.dy, outDy(), easeIn(clamp01(t / 340))));
+  return null;
+}
+// 瓶子停稳那一下水晃一晃、冒两颗气泡（真瓶子被拎着急停也是这样）
+function settleSlosh(force) {
+  const side = Math.random() < 0.5 ? 1 : -1;
+  kick(0.25, side * force, 10); kick(0.75, -side * force * 0.8, 10);
+  for (let i = 0; i < 2; i++) addPart({ type: 2, x: rnd(20, bottleW() - 20), y: L.INSET + rnd(2, 12), vx: 0, vy: rnd(150, 260), r: rnd(0.8, 1.8), ph: rnd(0, 6) });
+}
+
+/* ================= 每帧 ================= */
+const pBuf = new Float32Array(MAXP * 4);
+let raf = 0, last = 0;
+function frameLoop(now) {
+  raf = 0;
+  if (stage === 'none') return;
+  const dt = Math.min(0.05, last ? (now - last) / 1000 : 0.016); last = now;
+  if (stage === 'open' && now - st0 >= 640) stage = 'panel';
+  hv += ((stage === 'peek' && hoverDrop ? 1 : 0) - hv) * Math.min(1, dt * 14);   // 悬停时往下多探的那点，平滑过去
+  G = shapeAt(now);
+  physics(dt);
+  draw(now);
+  if ((stage === 'retract' || stage === 'hide') && now - st0 > 360) return stop();
+  raf = requestAnimationFrame(frameLoop);
+}
+function go(s) {
+  from = G; stage = s; st0 = performance.now();
+  if (!raf) { last = 0; raf = requestAnimationFrame(frameLoop); }
+}
+function stop() { stage = 'none'; gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
+
+function draw(now) {
+  const dpr = devicePixelRatio, W = Math.round(innerWidth * dpr), H = Math.round(innerHeight * dpr);
+  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+  gl.viewport(0, 0, W, H); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  if (!G) return;
+  const glX = x => x * dpr, glY = y => H - y * dpr;
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(U('uBg'), 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, waveTex); gl.uniform1i(U('uWave'), 1);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.uniform1f(U('uHasBg'), hasBg);
+  gl.uniform2f(U('uRes'), W, H);
+  gl.uniform2f(U('uBgOrg'), bgOrg[0], bgOrg[1]); gl.uniform2f(U('uBgSize'), bgSize[0], bgSize[1]);
+  gl.uniform2f(U('uCenter'), glX(G.cx), glY(G.cy));
+  gl.uniform2f(U('uHalf'), G.hx * dpr, G.hy * dpr);
+  gl.uniform1f(U('uRadius'), G.r * dpr);
+  gl.uniform1f(U('uNeck'), G.neck * dpr);
+  gl.uniform1f(U('uNeckTop'), H + 4 * dpr);
+  gl.uniform1f(U('uLens'), G.lens);
+  // 玻璃瓶：斜面和折射都比 Claude Code 整窗（thick 40 / refract 85）收一些
+  gl.uniform1f(U('uThick'), lerp(16, 5, G.lens) * dpr);
+  gl.uniform1f(U('uRefract'), 22 * dpr);
+  gl.uniform1f(U('uCA'), 0.35);
+  gl.uniform1f(U('uTint'), tint);
+  gl.uniform1f(U('uAlpha'), G.a);
+  gl.uniform1f(U('uDpr'), dpr);
+  gl.uniform1f(U('uWall'), 3 * dpr);
+  gl.uniform1f(U('uHover'), hoverDrop ? 1 : 0);
+  gl.uniform1f(U('uWater'), 1);
+  // 水位、粒子都在「瓶内坐标」里算，按瓶子当前的位置换到屏幕（瓶子上下滑，水跟着走）
+  const left = G.cx - G.hx, bottom = G.cy + G.hy, sx = G.hx * 2 / L.PANEL.w, sy = G.hy * 2 / L.PANEL.h;
+  const pl = left, pb = bottom, psx = sx, psy = sy;
+  gl.uniform1f(U('uSurf'), glY(bottom - (L.INSET + innerH() * lv) * sy));
+  gl.uniform1f(U('uAmp'), AMP_MAX * sy * dpr);
+  gl.uniform1f(U('uTime'), now / 1000);
+  gl.uniform1f(U('uStir'), stir);
+  gl.uniform1f(U('uMuted'), muted ? 1 : 0);
+  let n = 0;
+  for (const p of parts) {
+    pBuf[n * 4] = glX(pl + p.x * psx); pBuf[n * 4 + 1] = glY(pb - p.y * psy);
+    pBuf[n * 4 + 2] = p.r * Math.min(psx, psy) * dpr; pBuf[n * 4 + 3] = p.type;
+    if (++n >= MAXP) break;
+  }
+  gl.uniform4fv(U('uP'), pBuf);
+  gl.uniform1i(U('uPN'), n);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+function render() { document.body.classList.toggle('muted', muted); }
+
+/* ================= 主进程消息 ================= */
+window.vol.on('vol:peek', async ({ layout, bg, state }) => {
+  L = layout;
+  v = state.v; muted = state.muted; render();
+  hoverDrop = false; hv = 0;
+  await loadBg(bg);
+  resetWater(); lv = target = v;          // 探出来的时候水已经在里面了
+  G = null; go('peek');
+  setTimeout(() => { if (stage === 'peek') settleSlosh(28); }, 260);
+});
+window.vol.on('vol:open', ({ state }) => {
+  v = state.v; muted = state.muted; target = v; render();
+  go('open');
+  setTimeout(() => { if (stage === 'open' || stage === 'panel') settleSlosh(55); }, 300);
+});
+window.vol.on('vol:retract', () => { if (stage === 'peek') go('retract'); });
+window.vol.on('vol:hide', () => { document.body.classList.remove('drag'); if (stage !== 'none') go('hide'); });
+window.vol.on('vol:ui', u => {
+  const c = document.body.classList;
+  c.toggle('drag', !!u.drag);
+  const hd = u.hover === 'peek';
+  if (hd && !hoverDrop && stage === 'peek') kick(0.5, 30, 14);   // 鼠标碰到瓶底：水轻轻一晃
+  hoverDrop = hd;
+  if (u.px != null) splashX = u.px;
+  if (u.state) {
+    if (u.state.muted !== muted && stage === 'panel') for (let n = 1; n <= 2; n++) avel[n] += (u.state.muted ? 30 : -30) / n;   // 静音 / 取消时整瓶一晃
+    v = u.state.v; muted = u.state.muted; target = v; render();
+  }
+});
+addEventListener('wheel', e => { e.preventDefault(); window.vol.wheel(e.deltaY < 0 ? 1 : -1); }, { passive: false });
+render();
+</script>
+</body>
+</html>
