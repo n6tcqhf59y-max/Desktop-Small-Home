@@ -713,12 +713,12 @@ void main(){ o = vec4(1.0 - exp(-texture(uTex, vUv).rgb * 1.1), 1.0); }`;
     if (on) {
       // 音乐停了 3 秒、进了编辑态、或桌面被别的窗口盖住 → 退出（被盖住时没必要继续画）。
       // 查窗口要枚举一遍系统窗口，3 秒查一次就够
-      if (!media.playing || media.type === 'video') stoppedAt = stoppedAt || Date.now(); else stoppedAt = 0;
+      if (!media.playing || media.type !== 'music') stoppedAt = stoppedAt || Date.now(); else stoppedAt = 0;
       const covered = ++checkN % 3 === 0 && !(await desk.desktopClear());
       if (editing || (stoppedAt && Date.now() - stoppedAt > 3000) || covered) { lastInput = Date.now(); exit(); }
       return;
     }
-    if (!enabled || editing || document.hidden || !media.playing || media.type === 'video') return;
+    if (!enabled || editing || document.hidden || !media.playing || media.type !== 'music') return;   // 只认明确是音乐的，「未知」不算
     if (Date.now() - lastInput >= IDLE_MS) enter();
   }, 1000);
 })();

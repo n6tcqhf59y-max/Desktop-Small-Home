@@ -66,6 +66,9 @@ function Get-AudioMusic {
   }
   $null
 }
+# 浏览器（Chromium 系往 SMTC 报的类型一律是 Music，B 站 / YouTube 也一样）和视频软件来的会话一律当视频
+$VideoRe = 'chrome|msedge|firefox|opera|brave|vivaldi|360se|360chrome|qqbrowser|sogouexplorer|liebao|quark|bilibili|iqiyi|youku|qqlive|tencentvideo|potplayer|vlc|mpc-hc|mpv'
+$Rank = @{ unknown = 1; music = 2; video = 3 }
 while ($true) {
   $out = @{ playing = $false; type = 'unknown'; title = ''; artist = ''; app = '' }
   try {
@@ -73,14 +76,14 @@ while ($true) {
       $pb = $s.GetPlaybackInfo()
       if ([int]$pb.PlaybackStatus -ne 4) { continue }     # 4 = Playing
       $ty = if ($pb.PlaybackType) { [int]$pb.PlaybackType.Value } else { 0 }   # 1 Unknown 2 Music 3 Video 4 Image
-      $kind = if ($ty -eq 3) { 'video' } elseif ($ty -eq 2) { 'music' } else { 'unknown' }
-      if ($out.playing -and $out.type -eq 'video') { continue }
-      if ($out.playing -and $kind -ne 'video' -and $out.type -eq 'music') { continue }
+      $app = [string]$s.SourceAppUserModelId
+      $kind = if ($ty -eq 3 -or $app -match $VideoRe) { 'video' } elseif ($ty -eq 2 -or $app -match $MusicRe) { 'music' } else { 'unknown' }
+      if ($out.playing -and $Rank[$out.type] -ge $Rank[$kind]) { continue }   # 有视频就算视频，其次音乐
       $p = Await ($s.TryGetMediaPropertiesAsync()) $tProps
-      $out = @{ playing = $true; type = $kind; title = [string]$p.Title; artist = [string]$p.Artist; app = [string]$s.SourceAppUserModelId }
+      $out = @{ playing = $true; type = $kind; title = [string]$p.Title; artist = [string]$p.Artist; app = $app }
     }
   } catch {}
-  if (-not $out.playing) {
+  if (-not $out.playing -or $out.type -eq 'unknown') {
     $m = Get-AudioMusic
     if ($m) { $out = @{ playing = $true; type = 'music'; title = [string]$m.title; artist = ''; app = [string]$m.name } }
   }
