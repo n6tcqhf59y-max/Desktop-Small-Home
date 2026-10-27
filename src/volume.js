@@ -1,7 +1,7 @@
 /* ================= 顶边水瓶音量（全局） =================
  * 鼠标路过任意屏幕最上沿的正中间那一段 → 一只装着水的玻璃瓶从屏幕顶边正中探出瓶底（能看见里面的水）。
- * 点一下瓶底 → 整只瓶子滑下来，瓶里的水位就是音量：在瓶上按住上下拖，水面跟到哪；滚轮微调。
- * 瓶里不放数字和图标，只有水。探出来没人点，过一会儿缩回去。瓶子在鼠标离开一会儿、或点别处后缩回屏幕上沿。
+ * 鼠标在瓶底上停 1 秒（或直接点一下）→ 整只瓶子滑下来，瓶里的水位就是音量：在瓶上按住上下拖，水面跟到哪；滚轮微调。
+ * 瓶里不放数字和图标，只有水。探出来没人碰，过一会儿缩回去。瓶子在鼠标离开一会儿、或点别处后缩回屏幕上沿。
  *
  * 几个关键决定：
  * - 桌面主窗口嵌在 Progman 底下，盖不到别的程序上面，所以这是独立的置顶小窗，
@@ -20,6 +20,7 @@ const { spawn } = require('child_process');
 
 const PEEK_LIFE = 1500;    // 瓶底探出来多久没人点就缩回去（鼠标停在瓶底上不算）
 const PEEK_READY = 150;    // 探出来多久之后才能点（之前还在往下弹，点击穿透）
+const DWELL_MS = 1000;     // 鼠标在瓶底上停这么久就自动整只滑下来，不用点
 // 没有按时间的冷却：缩回去之后，鼠标只要离开过顶边再碰到，就马上再探出来（armed）
 const ZONE_HALF = 150;     // 只有屏幕顶边正中间左右各这么宽（DIP）的一段能触发，瓶子固定从屏幕正中探出来
 const NEAR_TOP = 140;      // 鼠标离屏幕顶这么近就先把这块屏幕截好，碰到顶边时不用再等截图
@@ -39,7 +40,7 @@ const LAYOUT = { W, H, PANEL, PEEK, PEEK_HOVER, INSET };
 let ROOT, log = () => {};
 let win = null, loaded = null;
 let mode = 'idle';          // idle | peek | panel | closing
-let modeT = 0, armed = true, place = null, lastInside = 0;
+let modeT = 0, armed = true, place = null, lastInside = 0, overSince = 0;
 
 /* ---------- VolumeCtl 常驻进程 ---------- */
 let ctl = null, waiters = [], state = { v: 0, muted: false };
@@ -172,11 +173,11 @@ async function spawnPeek(cursor) {
   win.setBounds(place.bounds);
   win.showInactive();
   win.setBounds(place.bounds);   // 跨不同缩放的屏幕时第一次 setBounds 会按旧屏的 DPI 算，再设一次校正
-  modeT = Date.now();
+  modeT = Date.now(); overSince = 0;
   startLoop();
 }
 
-// 2) 点了瓶底：整只滑下来
+// 2) 在瓶底上停够 DWELL_MS（或点了瓶底）：整只滑下来
 function openPanel() {
   mode = 'panel'; modeT = lastInside = Date.now();
   drag = false; hover = null;
@@ -231,6 +232,10 @@ function loop() {
     const h = over ? 'peek' : null;
     if (h !== hover) { hover = h; sendUi({}); }
     if (press && over) return openPanel();
+    // 停留计时：移开就清零，回来重新算
+    if (!over) overSince = 0;
+    else if (!overSince) overSince = now;
+    else if (now - overSince >= DWELL_MS && !down) return openPanel();
     if (!over && now - modeT > PEEK_LIFE) finish('vol:retract', 380);
     return;
   }
