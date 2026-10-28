@@ -1513,22 +1513,21 @@ function mountStocks(body) {
   };
   const markTf = () => fDet.querySelectorAll('.sk-tfs i').forEach(i => i.classList.toggle('on', i.dataset.v === tf));
 
-  /* 模拟买入栏：左边每条买入价一个标签（现价相对它的涨跌，✕ 删），右边是分组按钮（已自选）或「加到 当前分组」（还没加）。
+  /* 模拟买入栏：每只股票在每个分组里只有一笔模拟买入（买入价 + 金额）。没有时按钮是「＋ 模拟买入」，
+   * 有了就只显示这一笔（✕ 删），按钮变成「修改」，改的是这一笔，不会再加新的。
+   * 老版本可能存了好几笔：显示时合成一笔（成本按股数加权、金额相加），一改就存成一笔。
    * 记录按当前分组存（skSimG[分组][代码]），换个分组进来是另一套；不跟自选绑：没加自选的也能先记 */
   const renderSim = () => {
-    const it = cur, g = curG(), q = quotes.get(it.c), price = q && q.price, list = skSims(g, it.c);
-    const sum = skSimSum(g, it.c, price);
-    $('.chips', fDet).innerHTML = list.length ? `<span class="tot" title="共 ${skQty(sum.qty)} 股，成本 ${skPrice(it.m, sum.cost)}">总 <b>${skMoney(sum.amt).replace(/^\+/, '')}</b>${
-      sum.pnl == null ? '' : ` · 起伏 <b class="${skCls(sum.pnl)}">${skMoney(sum.pnl)}（${skPct(sum.pct)}）</b>`}</span>`
-      + list.map(r => `<span class="rec" data-id="${r.id}" title="约 ${skQty(skQ(r))} 股">买入 ${skPrice(it.m, r.p)} · ${skMoney(r.p * skQ(r)).replace(/^\+/, '')}${
-        price == null ? '' : ` <b class="${skCls(price - r.p)}">${skMoney((price - r.p) * skQ(r))}</b>`}<i class="x" title="删除这笔">✕</i></span>`).join('')
+    const it = cur, g = curG(), q = quotes.get(it.c), price = q && q.price, sum = skSimSum(g, it.c, price);
+    $('.chips', fDet).innerHTML = sum ? `<span class="rec" title="约 ${skQty(sum.qty)} 股">买入 <b>${skPrice(it.m, sum.cost)}</b> · 金额 <b>${skMoney(sum.amt).replace(/^\+/, '')}</b>${
+      sum.pnl == null ? '' : ` · 起伏 <b class="${skCls(sum.pnl)}">${skMoney(sum.pnl)}（${skPct(sum.pct)}）</b>`}<i class="x" title="删除模拟买入">✕</i></span>`
       : `<span class="tip">「${esc(g)}」里的模拟买入：填买入价和买入金额，K 线上画一条虚线</span>`;
-    fDet.querySelectorAll('.chips .rec .x').forEach(x => x.onclick = () => {
-      const id = +x.parentNode.dataset.id;
-      skSetSims(g, it.c, skSims(g, it.c).filter(r => r.id !== id));
-      renderSim();
-    });
-    if (chart) chart.setMarks(list);
+    const x = $('.chips .rec .x', fDet);
+    if (x) x.onclick = () => { skSetSims(g, it.c, []); renderSim(); };
+    const add = $('.sim-add', fDet);
+    add.textContent = sum ? '修改' : '＋ 模拟买入';
+    add.title = sum ? '修改这笔模拟买入的价格和金额' : '填买入价和买入金额，K 线上画一条虚线，算盈亏（只记在当前分组）';
+    if (chart) chart.setMarks(sum ? [{ p: sum.cost }] : []);
   };
   /* 已自选：按钮写着所在分组，点开一个勾选列表，可以同时勾多个分组（至少留一个）；
    * 还没自选：「加到 当前分组」 */
@@ -1562,9 +1561,10 @@ function mountStocks(body) {
     const form = $('.sk-simform', fDet), add = $('.sim-add', fDet), fP = $('.f-p', form), fA = $('.f-a', form);
     const close = () => { form.hidden = true; add.hidden = false; };
     add.onclick = () => {
-      const q = quotes.get(cur.c);
-      fP.value = q && q.price != null ? +q.price.toFixed(skDec(cur.m, Math.abs(q.price))) : '';
-      fA.value = '';
+      // 已经有了就带出原来的价格和金额来改；没有就默认现价
+      const q = quotes.get(cur.c), sum = skSimSum(curG(), cur.c, null), fix = v => +v.toFixed(skDec(cur.m, Math.abs(v)));
+      fP.value = sum ? fix(sum.cost) : q && q.price != null ? fix(q.price) : '';
+      fA.value = sum ? +sum.amt.toFixed(2) : '';
       form.hidden = false; add.hidden = true;
       fP.focus(); fP.select();
     };
@@ -1574,7 +1574,7 @@ function mountStocks(body) {
       if (!(p > 0)) return fP.focus();
       if (!(a > 0)) return fA.focus();
       // 只填金额，股数按 金额 / 买入价 折算（可以是小数），盈亏照旧按股数算
-      skSetSims(curG(), cur.c, [...skSims(curG(), cur.c), { id: Date.now(), p, a, q: a / p }]);
+      skSetSims(curG(), cur.c, [{ id: Date.now(), p, a, q: a / p }]);   // 只存一笔，有旧的就覆盖
       close(); renderSim();
     };
     form.onkeydown = e => {
