@@ -1247,6 +1247,7 @@ function mountStocks(body) {
   const curG = () => { const g = config.skGroup; return g === SK_ALL || skGroups().includes(g) ? g : SK_ALL; };
   const renderMain = () => {
     if (editingTab) return;   // 正在给分组起名，15 秒刷新别把输入框冲掉
+    if (spinning) { spinPending = true; return; }
     const g = curG();
     const keep = $('.sk-list', fMain) ? $('.sk-list', fMain).scrollTop : 0;
     const keepTabs = $('.sk-groups', fMain) ? $('.sk-groups', fMain).scrollLeft : 0;
@@ -1263,37 +1264,50 @@ function mountStocks(body) {
     tabs.onwheel = e => { if (!e.deltaY) return; e.preventDefault(); tabs.scrollLeft += e.deltaY; };
     tabs.querySelectorAll('i[data-g]').forEach(t => {
       const n = t.dataset.g;
-      // 切分组只换列表、标签原地改高亮，不整块重绘（否则双击的第一下就把标签换掉了，双击改名触发不了）
+      // 切分组整块转过去；改名双击的是当前分组（第一下点当前分组不会转）
       t.onclick = e => {
         if (e.target.closest('.x')) return delGroup(n);
-        if (curG() === n) return;
-        const order = [SK_ALL, ...skGroups()], dir = order.indexOf(n) > order.indexOf(curG()) ? 1 : -1;
-        config.skGroup = n; saveSoon(['skGroup']);
-        tabs.querySelectorAll('i[data-g]').forEach(x => x.classList.toggle('on', x === t));
-        t.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-        spinList(dir);
+        if (curG() === n || spinning) return;
+        const order = [SK_ALL, ...skGroups()];
+        spinGroup(n, order.indexOf(n) > order.indexOf(curG()) ? 1 : -1);
       };
       if (n !== SK_ALL && n !== SK_DEF_G) t.ondblclick = () => editTab(t, n);
     });
     $('.new', tabs).onclick = e => editTab(e.currentTarget, '');
   };
-  /* 切分组的转场：列表像立方体一样绕竖轴转走，换成新分组再从另一侧转进来。dir = 1 往右边的分组切（向左转），-1 反之。
-   * 连点时上一次的动画直接作废，内容只换最后一次的 */
-  let spinSeq = 0;
-  const spinList = dir => {
-    const box = $('.sk-list', fMain), my = ++spinSeq;
-    box.getAnimations().forEach(a => a.cancel());
-    const P = 'perspective(900px) ';
-    const out = box.animate([{ transform: P + 'rotateY(0deg)', opacity: 1 }, { transform: P + `rotateY(${-dir * 75}deg)`, opacity: 0 }],
-      { duration: 170, easing: 'cubic-bezier(.5,0,.9,.5)', fill: 'forwards' });
-    out.onfinish = () => {
-      if (my !== spinSeq || !alive) return;
-      box.scrollTop = 0;
-      renderList();
-      out.cancel();
-      box.animate([{ transform: P + `rotateY(${dir * 75}deg)`, opacity: 0 }, { transform: P + 'rotateY(0deg)', opacity: 1 }],
-        { duration: 260, easing: 'cubic-bezier(.2,.7,.3,1)' });
-    };
+  /* 切分组的转场：跟点股票进详情一样，整个立方体转 90°（0.85s）。往右边的分组切 = 向左转（新分组在右侧面），往左切 = 向右转。
+   * 做法：新分组先正常渲染进正面（事件都绑好），再把这些节点整个搬到要转过去的侧面，正面换回旧画面的快照；
+   * 转到位后把节点搬回正面、立方体无动画归零，两边内容一样所以看不出跳。侧面原来的详情 / 搜索内容会被清掉，下次进去会重建。
+   * 转动期间整块不响应点击，15 秒刷新也推迟到转完 */
+  let spinning = false, spinPending = false;
+  const spinGroup = (n, dir) => {
+    const side = dir > 0 ? fDet : fSearch;
+    const oldHTML = fMain.innerHTML, oldScroll = $('.sk-list', fMain).scrollTop, tabsLeft = $('.sk-groups', fMain).scrollLeft;
+    config.skGroup = n; saveSoon(['skGroup']);
+    renderMain();
+    side.replaceChildren(...fMain.childNodes);
+    fMain.innerHTML = oldHTML;
+    $('.sk-list', fMain).scrollTop = oldScroll;
+    const tabs = $('.sk-groups', side), on = $('.sk-groups i.on', side);
+    tabs.scrollLeft = tabsLeft;
+    if (on) on.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    spinning = true;
+    stage.classList.add('spinning');
+    cube.style.setProperty('--rot', dir > 0 ? '-90deg' : '90deg');
+    setTimeout(() => {
+      if (!alive) return;
+      const left = $('.sk-groups', side).scrollLeft;
+      fMain.replaceChildren(...side.childNodes);
+      side.innerHTML = '';
+      $('.sk-groups', fMain).scrollLeft = left;
+      cube.style.transition = 'none';
+      cube.style.setProperty('--rot', '0deg');
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        cube.style.transition = '';
+        spinning = false; stage.classList.remove('spinning');
+        if (spinPending) { spinPending = false; renderMain(); }
+      }));
+    }, 870);
   };
   const renderList = () => {
     const g = curG(), list = g === SK_ALL ? config.stockWatch : config.stockWatch.filter(it => skGrps(it).includes(g));
@@ -1359,6 +1373,7 @@ function mountStocks(body) {
   };
 
   const watchOf = it => config.stockWatch.find(x => x.c === it.c);
+  const addTarget = () => curG() === SK_ALL ? SK_DEF_G : curG();   // 在哪个分组里点的 ＋，就加到哪个分组
   // 加到分组 g：还没自选就新加一条；已经自选了（比如在默认里）就把 g 加进它的分组
   const addWatch = (q, g) => {
     g = g || SK_DEF_G;
@@ -1468,13 +1483,12 @@ function mountStocks(body) {
     if (chart) chart.setMarks(list);
   };
   /* 已自选：按钮写着所在分组，点开一个勾选列表，可以同时勾多个分组（至少留一个）；
-   * 还没自选：分组下拉 + 「加自选」 */
+   * 还没自选：「加到 当前分组」 */
   const renderGrp = () => {
     const w = watchOf(cur), box = $('.grp', fDet);
     if (!w) {
-      box.innerHTML = `<select class="sk-gsel" title="加到哪个分组">${skGroups().map(n => `<option>${esc(n)}</option>`).join('')}</select><span class="sk-btn pri add-w">＋ 加自选</span>`;
-      const sel = $('select', box);
-      $('.add-w', box).onclick = () => { addWatch(cur, sel.value); cur = watchOf(cur) || cur; renderGrp(); };
+      box.innerHTML = `<span class="sk-btn pri add-w">＋ 加到「${esc(addTarget())}」</span>`;
+      $('.add-w', box).onclick = () => { addWatch(cur, addTarget()); cur = watchOf(cur) || cur; renderGrp(); };
       return;
     }
     const gs = skGrps(w);
@@ -1576,23 +1590,17 @@ function mountStocks(body) {
   };
 
   /* ---------- 左侧面：搜索添加 ----------
-   * 点行 = 打开详情看看（返回回到这里），点行尾 ＋ = 加进自选，加到「加到」那排选中的分组（每次打开默认是「默认」），加完留在本页可以接着加 */
+   * 点行 = 打开详情看看（返回回到这里），点行尾 ＋ = 加进当前所在的分组（在「全部」里就加到「默认」），加完留在本页可以接着加。
+   * 已经在别的分组里的股票照样显示 ＋，点了就同时进这个分组 */
   let refreshSearch = () => {};
   const openSearch = () => {
-    let addG = SK_DEF_G;
+    const addG = addTarget();
     fSearch.innerHTML = `
-      <div class="sk-shead"><span class="back">‹ 返回</span><span class="title">添加</span><span></span></div>
+      <div class="sk-shead"><span class="back">‹ 返回</span><span class="title">添加到「${esc(addG)}」</span><span></span></div>
       <div class="wx-search"><span class="ic">🔍</span><input placeholder="名称 / 代码 / 拼音，如 茅台、00700、AAPL、BTC"></div>
-      <div class="sk-to"></div>
       <div class="sk-results"></div>`;
     $('.back', fSearch).onclick = () => { turn('main'); renderMain(); };
-    const inp = $('input', fSearch), res = $('.sk-results', fSearch), to = $('.sk-to', fSearch);
-    const renderTo = () => {
-      to.innerHTML = '<span>加到</span>' + skGroups().map(n => `<i data-g="${esc(n)}"${n === addG ? ' class="on"' : ''}>${esc(n)}</i>`).join('');
-      to.querySelectorAll('i').forEach(i => i.onclick = () => { addG = i.dataset.g; renderTo(); if (res.querySelector('.sk-res')) show(found, foundTitle); });
-    };
-    renderTo();
-    to.onwheel = e => { if (!e.deltaY) return; e.preventDefault(); to.scrollLeft += e.deltaY; };
+    const inp = $('input', fSearch), res = $('.sk-results', fSearch);
     let found = [], foundTitle = '';
     // ✓ = 已经在「加到」选中的那个分组里；在自选但不在这个分组的照样显示 ＋，点了就加进这个分组
     const has = it => { const w = watchOf(it); return !!w && skGrps(w).includes(addG); };
@@ -1613,7 +1621,7 @@ function mountStocks(body) {
         const st = $('.st', r); st.textContent = '✓'; st.title = tip(q);
       });
     };
-    refreshSearch = () => { renderTo(); if (res.querySelector('.sk-res')) show(found, foundTitle); };
+    refreshSearch = () => { if (res.querySelector('.sk-res')) show(found, foundTitle); };
     show(SK_PICKS, '常用');
     let timer = null, qn = 0;
     inp.oninput = () => {
@@ -1645,7 +1653,7 @@ function mountStocks(body) {
 
   renderMain();
   // 分组标签那排自己横向滚，这里不管
-  cubeWheel(body, e => e.target.closest('.sk-groups, .sk-to') ? null : view === 'main' ? $('.sk-list', fMain) : view === 'search' ? $('.sk-results', fSearch) : null);
+  cubeWheel(body, e => e.target.closest('.sk-groups') ? null : view === 'main' ? $('.sk-list', fMain) : view === 'search' ? $('.sk-results', fSearch) : null);
   loadQuotes();
   // 列表 15 秒刷新；详情页的 K 线：分钟级 15 秒一次，日线以上 60 秒一次
   let tick = 0;

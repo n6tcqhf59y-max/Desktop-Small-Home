@@ -516,18 +516,17 @@ body.edit #editBar{transform:translate(-50%,0)}
 .sk-res:not(.added) .st:hover{background:rgba(122,162,255,.55);color:#fff}
 .sk-res.added .st{background:none;cursor:default}
 .sk-res.fresh{animation:skFresh 1.4s ease}
-/* 分组：列表上方一排标签；搜索页「加到」一排 */
-.sk-groups,.sk-to{flex:none;display:flex;align-items:center;gap:4px;overflow-x:auto;overflow-y:hidden;margin-bottom:6px;white-space:nowrap}
-.sk-groups::-webkit-scrollbar,.sk-to::-webkit-scrollbar{display:none}
-.sk-groups i,.sk-to i{font-style:normal;flex:none;font-size:12px;padding:3px 10px;border-radius:7px;cursor:pointer;color:rgba(255,255,255,.65);position:relative}
-.sk-groups i:hover,.sk-to i:hover{color:#fff;background:rgba(255,255,255,.08)}
-.sk-groups i.on,.sk-to i.on{color:#fff;font-weight:700;background:rgba(255,255,255,.18)}
+/* 分组：列表上方一排标签 */
+.sk-groups{flex:none;display:flex;align-items:center;gap:4px;overflow-x:auto;overflow-y:hidden;margin-bottom:6px;white-space:nowrap}
+.sk-groups::-webkit-scrollbar{display:none}
+.sk-groups i{font-style:normal;flex:none;font-size:12px;padding:3px 10px;border-radius:7px;cursor:pointer;color:rgba(255,255,255,.65);position:relative}
+.sk-groups i:hover{color:#fff;background:rgba(255,255,255,.08)}
+.sk-groups i.on{color:#fff;font-weight:700;background:rgba(255,255,255,.18)}
 .sk-groups i .x{display:none;position:absolute;right:-3px;top:-4px;width:14px;height:14px;line-height:14px;text-align:center;border-radius:50%;font-size:8px;font-weight:400;background:rgba(40,44,56,.95);color:#ff8a8f}
 .sk-groups i:hover .x{display:block}
 .sk-groups i.new{color:rgba(255,255,255,.5);padding:3px 8px}
 .sk-groups i.editing{padding:0;background:none}
 .sk-groups i.editing input{width:80px;font:inherit;font-size:12px;color:#fff;background:rgba(0,0,0,.35);border:1px solid rgba(122,162,255,.8);border-radius:7px;padding:2px 8px;outline:none}
-.sk-to span{font-size:12px;color:var(--muted);margin-right:2px}
 .sk-row .nm small .sim{margin-left:6px;padding:0 4px;border-radius:4px;background:rgba(255,154,60,.18);color:#ffc08a}
 .sk-row .nm small .sim.up{color:var(--up)} .sk-row .nm small .sim.down{color:var(--down)}
 /* 详情页的模拟买入栏 */
@@ -559,7 +558,7 @@ body.edit #editBar{transform:translate(-50%,0)}
 .sk-gpop i:hover{background:rgba(255,255,255,.1)}
 .sk-gpop i b{width:12px;color:#7aa2ff;visibility:hidden}
 .sk-gpop i.on b{visibility:visible} .sk-gpop i.on{color:#fff}
-.sk-list{transform-origin:50% 50%}
+.stage.spinning .face{pointer-events:none}   /* 股票切分组转动中 */
 .sk-simform{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:6px;padding:6px 8px;border-radius:8px;background:rgba(0,0,0,.22);border:1px solid rgba(255,154,60,.35)}
 .sk-simform[hidden]{display:none}
 .sk-simform label{display:flex;align-items:center;gap:4px;color:rgba(255,255,255,.6)}
