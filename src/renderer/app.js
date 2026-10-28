@@ -1079,10 +1079,10 @@ ${a.icon} ${a.title}`).join('');
 
 /* ===================== 股票：A股 / 港股 / 美股 / 虚拟币 =====================
  * 跟天气模块一样是个立方体：正面 = 列表（不分市场）；点某一只 → 向左转到右侧面的详情（K 线）；
- * 点「＋」→ 向右转到左侧面的搜索页：点某一行只是打开详情看看（不加），点行尾的 ＋ 才加进自选（加到搜索框下面选中的分组）。
- * 自选存在 config.stockWatch = [{ m: 'cn'|'hk'|'us'|'crypto', c: 代码, n: 名字, g?: [所在分组…]（没有 = 只在默认；一只可以同时在多个分组） }]，
- * 分组存 config.stockGroups = ['默认', ...]，当前看的分组 config.skGroup（'全部' 或某个分组）。
- * 模拟买入按分组各记各的：config.skSimG = { 分组名（含「全部」）: { 代码: [{ id, p: 买入价, a: 买入金额, q: 股数 = a / p }] } }，
+ * 点「＋」→ 向右转到左侧面的搜索页：点某一行只是打开详情看看（不加），点行尾的 ＋ 才加进当前所在的分组。
+ * 自选存在 config.stockWatch = [{ m: 'cn'|'hk'|'us'|'crypto', c: 代码, n: 名字, g: [所在分组…]（至少一个，可以同时在多个分组） }]，
+ * 分组存 config.stockGroups（全是普通分组，至少一个），当前看的分组 config.skGroup。
+ * 模拟买入按分组各记各的、互不影响：config.skSimG = { 分组名: { 代码: [{ id, p: 买入价, a: 买入金额, q: 股数 = a / p }] } }，
  * 在哪个分组里点进详情就看 / 设哪个分组的，详情页 K 线上画成一条横贯的虚线。绿涨红跌 */
 const SK_MKT = { cn: 'A股', hk: '港股', us: '美股', crypto: '币' };
 // 详情页的周期：A股有 30 分钟 / 1 小时 K 线，港美股腾讯只给分时和日周月
@@ -1110,25 +1110,19 @@ const skPct = p => (p > 0 ? '+' : '') + (p || 0).toFixed(2) + '%';
 const skCls = p => p > 0 ? 'up' : p < 0 ? 'down' : 'flat';
 const skBig = v => !Number.isFinite(v) || !v ? '--' : v >= 1e8 ? (v / 1e8).toFixed(2) + '亿' : v >= 1e4 ? (v / 1e4).toFixed(2) + '万' : (+v.toFixed(2)).toString();
 
-const SK_DEF_G = '默认', SK_ALL = '全部';
+/* 分组：config.stockGroups 里全是普通分组（没有「全部」「默认」这种特殊分组），都能改名、能删，但至少留一个。
+ * 每只自选的 g = [所在分组…]，至少一个；模拟买入也按分组各记各的 */
+const SK_FIRST_G = '自选';   // 一个分组都没有时（全新安装）建的第一个分组名，之后可以随便改
 const skGroups = () => {
-  const g = config.stockGroups;
-  if (!Array.isArray(g) || g[0] !== SK_DEF_G) config.stockGroups = [SK_DEF_G, ...(Array.isArray(g) ? g.filter(x => x !== SK_DEF_G) : [])];
+  if (!Array.isArray(config.stockGroups) || !config.stockGroups.length) config.stockGroups = [SK_FIRST_G];
   return config.stockGroups;
 };
-// 所在分组（老数据 g 是单个字符串，也认）；全被删光了就算回默认
-const skGrps = it => {
-  const all = skGroups(), l = (Array.isArray(it.g) ? it.g : it.g ? [it.g] : [SK_DEF_G]).filter(x => all.includes(x));
-  return l.length ? l : [SK_DEF_G];
-};
-const skSetGrps = (it, l) => {
-  l = skGroups().filter(x => l.includes(x));   // 按分组顺序排、去重
-  if (!l.length || (l.length === 1 && l[0] === SK_DEF_G)) delete it.g; else it.g = l;
-};
-// 老版本不分组的 config.skSim = { 代码: [...] } 第一次用时整体归到「默认」
+const skGrps = it => { const all = skGroups(); return (Array.isArray(it.g) ? it.g : []).filter(x => all.includes(x)); };
+const skSetGrps = (it, l) => { it.g = skGroups().filter(x => l.includes(x)); };   // 按分组顺序排、去重
+// 老版本不分组的 config.skSim = { 代码: [...] } 第一次用时整体归到第一个分组
 const skSimAll = () => {
   if (!config.skSimG) {
-    config.skSimG = config.skSim && Object.keys(config.skSim).length ? { [SK_DEF_G]: config.skSim } : {};
+    config.skSimG = config.skSim && Object.keys(config.skSim).length ? { [skGroups()[0]]: config.skSim } : {};
     config.skSim = null;
     saveSoon(['skSimG', 'skSim']);
   }
@@ -1166,6 +1160,24 @@ function skMigrate() {
   ] : SK_DEFAULT.map(x => ({ ...x }));
   saveSoon(['stockWatch']);
 }
+/* 老版本有特殊的「全部」「默认」：「默认」变成一个普通分组（名字照旧，可以改），没写分组的股票都归它；
+ * 「全部」取消，它名下的模拟买入也就不要了。只跑一次（skGrpV = 2） */
+function skMigrateGroups() {
+  if (config.skGrpV === 2) return;
+  const old = Array.isArray(config.stockGroups) ? config.stockGroups.filter(x => x !== '全部') : [];
+  const def = '默认';
+  const orphan = config.stockWatch.some(it => !(Array.isArray(it.g) ? it.g : it.g ? [it.g] : []).length);
+  config.stockGroups = old.length ? old : [orphan || !config.stockWatch.length ? def : SK_FIRST_G];
+  if (orphan && !config.stockGroups.includes(def)) config.stockGroups.unshift(def);
+  config.stockWatch.forEach(it => {
+    const l = (Array.isArray(it.g) ? it.g : it.g ? [it.g] : []).filter(x => config.stockGroups.includes(x));
+    it.g = l.length ? l : [config.stockGroups.includes(def) ? def : config.stockGroups[0]];
+  });
+  if (config.skSimG && config.skSimG['全部']) { const { '全部': _, ...rest } = config.skSimG; config.skSimG = rest; }
+  if (!config.stockGroups.includes(config.skGroup)) config.skGroup = config.stockGroups[0];
+  config.skGrpV = 2;
+  saveSoon(['stockGroups', 'stockWatch', 'skSimG', 'skGroup', 'skGrpV']);
+}
 
 /* 立方体面里的列表自己接管滚轮：Chromium 对 preserve-3d + backface-visibility 里的滚动容器做合成线程滚动命中时，
  * 窗口被遮挡 / 后台久了 GPU 图层重建后会命中失败，滚轮就再也滚不动（要重载才好）。
@@ -1183,6 +1195,7 @@ function cubeWheel(body, pick) {
 
 function mountStocks(body) {
   skMigrate();
+  skMigrateGroups();
   let alive = true, view = 'main', cur = null, tf = null, chart = null;
   const quotes = new Map();   // 代码 → 行情
 
@@ -1266,7 +1279,7 @@ function mountStocks(body) {
 
   /* ---------- 正面：分组标签 + 列表 ---------- */
   let lastTime = '', editingTab = false;
-  const curG = () => { const g = config.skGroup; return g === SK_ALL || skGroups().includes(g) ? g : SK_ALL; };
+  const curG = () => { const g = config.skGroup; return skGroups().includes(g) ? g : skGroups()[0]; };
   const renderMain = () => {
     if (editingTab) return;   // 正在给分组起名，15 秒刷新别把输入框冲掉
     if (spinning) { spinPending = true; return; }
@@ -1275,8 +1288,8 @@ function mountStocks(body) {
     const keepTabs = $('.sk-groups', fMain) ? $('.sk-groups', fMain).scrollLeft : 0;
     fMain.innerHTML = `
       <div class="sk-head"><span class="time">${esc(lastTime)}</span><span class="add" title="添加股票 / 币">＋</span></div>
-      <div class="sk-groups">${[SK_ALL, ...skGroups()].map(n => `<i data-g="${esc(n)}"${n === g ? ' class="on"' : ''}${n !== SK_ALL && n !== SK_DEF_G ? ' title="双击改名"' : ''}>${esc(n)}${
-        n !== SK_ALL && n !== SK_DEF_G ? '<b class="x" title="删除分组（股票不删，没有别的分组的回到「默认」）">✕</b>' : ''}</i>`).join('')}<i class="new" title="新建分组">＋</i></div>
+      <div class="sk-groups">${skGroups().map(n => `<i data-g="${esc(n)}"${n === g ? ' class="on"' : ''} title="双击改名">${esc(n)}${
+        skGroups().length > 1 ? '<b class="x" title="删除分组">✕</b>' : ''}</i>`).join('')}<i class="new" title="新建分组">＋</i></div>
       <div class="sk-lwrap"><div class="sk-list"></div></div>`;
     renderList();
     $('.sk-list', fMain).scrollTop = keep;
@@ -1290,10 +1303,10 @@ function mountStocks(body) {
       t.onclick = e => {
         if (e.target.closest('.x')) return delGroup(n);
         if (curG() === n || spinning) return;
-        const order = [SK_ALL, ...skGroups()];
+        const order = skGroups();
         spinGroup(t, n, order.indexOf(n) > order.indexOf(curG()) ? 1 : -1);
       };
-      if (n !== SK_ALL && n !== SK_DEF_G) t.ondblclick = () => editTab(t, n);
+      t.ondblclick = e => { if (!e.target.closest('.x')) editTab(t, n); };
     });
     $('.new', tabs).onclick = e => editTab(e.currentTarget, '');
   };
@@ -1332,7 +1345,7 @@ function mountStocks(body) {
     };
   };
   const renderList = (box = $('.sk-list', fMain)) => {
-    const g = curG(), list = g === SK_ALL ? config.stockWatch : config.stockWatch.filter(it => skGrps(it).includes(g));
+    const g = curG(), list = config.stockWatch.filter(it => skGrps(it).includes(g));
     // 列表最上面：这个分组所有模拟仓的总买入（「总」）、总盈亏（「起伏」）（不分币种，直接按数字加）。跟着列表一起转
     let buy = 0, pnl = 0, has = false;
     list.forEach(it => { const q = quotes.get(it.c), sum = skSimSum(g, it.c, q && q.price); if (sum) { has = true; buy += sum.amt; pnl += sum.pnl || 0; } });
@@ -1344,15 +1357,16 @@ function mountStocks(body) {
             sum ? `<span class="sim ${sum.pnl == null ? 'flat' : skCls(sum.pnl)}" title="模拟持仓 ${skQty(sum.qty)} 股，成本 ${skPrice(it.m, sum.cost)}${sum.pct == null ? '' : '，' + skPct(sum.pct)}">盈亏 ${sum.pnl == null ? '--' : skMoney(sum.pnl)}</span>` : ''}</small></div>
           <div class="p">${q ? skPrice(it.m, q.price) : '--'}${q && q.ext ? `<small class="ext" title="${esc(q.ext.time)}">${q.ext.label} <span class="${skCls(q.ext.pct)}">${skPrice(it.m, q.ext.price)} ${skPct(q.ext.pct)}</span></small>` : ''}</div>
           <div class="chg ${q ? skCls(q.pct) : 'flat'}">${q ? skPct(q.pct) : '--'}</div>
-          <div class="del" title="${g === SK_ALL ? '从自选移除' : '移出「' + esc(g) + '」（不在别的分组里就从自选移除）'}">✕</div></div>`;
-      }).join('') : `<div class="empty">${g === SK_ALL ? '还没有添加，点右上角 ＋ 添加' : '这个分组还没有股票：点右上角 ＋ 添加时选这个分组，或在股票详情里改分组'}</div>`);
+          <div class="del" title="移出「${esc(g)}」">✕</div></div>`;
+      }).join('') : '<div class="empty">这个分组还没有股票，点右上角 ＋ 添加</div>');
     box.querySelectorAll('.sk-row').forEach(r => r.onclick = e => {
       const it = config.stockWatch.find(x => x.c === r.dataset.c);
       if (!it) return;
       if (e.target.closest('.del')) {
-        // 在某个分组里点 ✕ 只移出这个分组；在「全部」里，或它只剩这一个分组，就从自选移除
+        // ✕ 只移出当前分组（这个分组里它的模拟买入一起删）；它不在别的分组里了就从自选移除
         const g = curG(), rest = skGrps(it).filter(x => x !== g);
-        if (g !== SK_ALL && rest.length) skSetGrps(it, rest);
+        skSetSims(g, it.c, []);
+        if (rest.length) skSetGrps(it, rest);
         else { config.stockWatch = config.stockWatch.filter(x => x !== it); quotes.delete(it.c); }
         saveSoon(['stockWatch']); renderList(); return;
       }
@@ -1360,7 +1374,7 @@ function mountStocks(body) {
     });
   };
 
-  // 分组标签原地变输入框：old 为空 = 新建，否则改名。回车 / 失焦提交，Esc 取消；空名、重名、叫「全部」都算取消
+  // 分组标签原地变输入框：old 为空 = 新建，否则改名。回车 / 失焦提交，Esc 取消；空名、跟别的分组重名都算取消
   const editTab = (el, old) => {
     editingTab = true;
     el.classList.add('editing');
@@ -1372,11 +1386,11 @@ function mountStocks(body) {
       if (done) return;
       done = true; editingTab = false;
       const n = inp.value.trim(), gs = skGroups();
-      if (ok && n && n !== old && n !== SK_ALL && !gs.includes(n)) {
+      if (ok && n && n !== old && !gs.includes(n)) {
         if (!old) config.stockGroups = [...gs, n];
         else {
           config.stockGroups = gs.map(x => x === old ? n : x);
-          config.stockWatch.forEach(it => { if (it.g) it.g = (Array.isArray(it.g) ? it.g : [it.g]).map(x => x === old ? n : x); });
+          config.stockWatch.forEach(it => { if (Array.isArray(it.g)) it.g = it.g.map(x => x === old ? n : x); });
           const sims = skSimAll();
           if (sims[old]) { const { [old]: v, ...rest } = sims; config.skSimG = { ...rest, [n]: v }; saveSoon(['skSimG']); }
         }
@@ -1390,27 +1404,39 @@ function mountStocks(body) {
     inp.onclick = e => e.stopPropagation();
     inp.ondblclick = e => e.stopPropagation();
   };
-  // 删分组：只是把股票移出这个分组，不会删股票；它没有别的分组了就回到「默认」
+  /* 删分组：只剩一个分组时不能删（✕ 都不显示）。点 ✕ 后标签变红「再点删除」，3 秒内再点一次才删。
+   * 删掉后：这个分组的模拟买入一起删；只在这个分组里的股票从自选移除，同时在别的分组里的不受影响 */
+  let delArm = null, delTimer = null;
   const delGroup = n => {
-    config.stockWatch.forEach(it => skSetGrps(it, skGrps(it).filter(x => x !== n)));
+    if (skGroups().length <= 1) return;
+    const tab = [...fMain.querySelectorAll('.sk-groups i[data-g]')].find(x => x.dataset.g === n);
+    if (delArm !== n) {
+      delArm = n; clearTimeout(delTimer);
+      fMain.querySelectorAll('.sk-groups i.arm').forEach(x => x.classList.remove('arm'));
+      if (tab) { tab.classList.add('arm'); const x = $('.x', tab); if (x) { x.textContent = '再点删除'; x.title = '只在这个分组里的股票会从自选移除'; } }
+      delTimer = setTimeout(() => { delArm = null; renderMain(); }, 3000);
+      return;
+    }
+    delArm = null; clearTimeout(delTimer);
+    config.stockWatch = config.stockWatch.filter(it => { const l = skGrps(it).filter(x => x !== n); if (!l.length) return false; skSetGrps(it, l); return true; });
     config.stockGroups = skGroups().filter(x => x !== n);
-    if (skSimAll()[n]) { const { [n]: _, ...rest } = skSimAll(); config.skSimG = rest; saveSoon(['skSimG']); }   // 这个分组的模拟仓一起删
-    if (config.skGroup === n) config.skGroup = SK_ALL;
+    if (skSimAll()[n]) { const { [n]: _, ...rest } = skSimAll(); config.skSimG = rest; saveSoon(['skSimG']); }
+    if (config.skGroup === n) config.skGroup = config.stockGroups[0];
     saveSoon(['stockGroups', 'stockWatch', 'skGroup']);
     renderMain();
   };
 
   const watchOf = it => config.stockWatch.find(x => x.c === it.c);
-  const addTarget = () => curG() === SK_ALL ? SK_DEF_G : curG();   // 在哪个分组里点的 ＋，就加到哪个分组
-  // 加到分组 g：还没自选就新加一条；已经自选了（比如在默认里）就把 g 加进它的分组
+  const addTarget = () => curG();   // 在哪个分组里点的 ＋，就加到哪个分组
+  // 加到分组 g：还没自选就新加一条；已经在别的分组里了就把 g 加进它的分组
   const addWatch = (q, g) => {
-    g = g || SK_DEF_G;
+    g = g || curG();
     const w = watchOf(q);
     if (w) {
       if (!skGrps(w).includes(g)) { skSetGrps(w, [...skGrps(w), g]); saveSoon(['stockWatch']); }
       return;
     }
-    config.stockWatch = [...config.stockWatch, { m: q.m, c: q.c, n: q.name || q.n || '', ...(g !== SK_DEF_G ? { g: [g] } : {}) }];
+    config.stockWatch = [...config.stockWatch, { m: q.m, c: q.c, n: q.name || q.n || '', g: [g] }];
     saveSoon(['stockWatch']);
     if (q.price != null) quotes.set(q.c, q);
     loadQuotes();
@@ -1524,6 +1550,7 @@ function mountStocks(body) {
       const next = cur2.includes(n) ? cur2.filter(x => x !== n) : [...cur2, n];
       if (!next.length) return;   // 至少留一个分组；要彻底移除去列表点 ✕
       skSetGrps(w, next); saveSoon(['stockWatch']);
+      if (!next.includes(n)) skSetSims(n, w.c, []);   // 移出分组，它在这个分组里的模拟买入一起删
       i.classList.toggle('on', next.includes(n));
       $('.sk-gbtn', box).textContent = skGrps(w).join('、') + ' ▾';
     });

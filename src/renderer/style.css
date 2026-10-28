@@ -524,6 +524,8 @@ body.edit #editBar{transform:translate(-50%,0)}
 .sk-groups i.on{color:#fff;font-weight:700;background:rgba(255,255,255,.18)}
 .sk-groups i .x{display:none;position:absolute;right:-3px;top:-4px;width:14px;height:14px;line-height:14px;text-align:center;border-radius:50%;font-size:8px;font-weight:400;background:rgba(40,44,56,.95);color:#ff8a8f}
 .sk-groups i:hover .x{display:block}
+.sk-groups i.arm{background:rgba(246,70,93,.25);color:#fff}
+.sk-groups i.arm .x{display:block;position:static;width:auto;height:auto;line-height:inherit;margin-left:6px;padding:0 5px;border-radius:5px;font-size:11px;font-weight:700;background:#f6465d;color:#fff}
 .sk-groups i.new{color:rgba(255,255,255,.5);padding:3px 8px}
 .sk-groups i.editing{padding:0;background:none}
 .sk-groups i.editing input{width:80px;font:inherit;font-size:12px;color:#fff;background:rgba(0,0,0,.35);border:1px solid rgba(122,162,255,.8);border-radius:7px;padding:2px 8px;outline:none}
