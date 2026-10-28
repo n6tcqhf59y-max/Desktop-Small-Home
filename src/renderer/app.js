@@ -1282,7 +1282,7 @@ function mountStocks(body) {
   editMo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
 
   /* ---------- 正面：分组标签 + 列表 ---------- */
-  let lastTime = '', editingTab = false;
+  let lastTime = '', editingTab = false, simShowUntil = 0;
   const curG = () => { const g = config.skGroup; return skGroups().includes(g) ? g : skGroups()[0]; };
   const renderMain = () => {
     if (editingTab) return;   // 正在给分组起名，15 秒刷新别把输入框冲掉
@@ -1362,7 +1362,7 @@ function mountStocks(body) {
     });
     const allAmt = pcts.length && nAmt === pcts.length;
     const pct = !pcts.length ? null : allAmt && buy ? pnl / buy * 100 : pcts.reduce((x, y) => x + y, 0) / pcts.length;
-    const head = !pcts.length && !nAmt ? '' : `<div class="sk-simtot">${nAmt ? `<span>总 <b>${skMoney(buy).replace(/^\+/, '')}</b></span>` : ''}<span>起伏 ${
+    const head = !pcts.length && !nAmt ? '' : `<div class="sk-simtot${Date.now() < simShowUntil ? ' show' : ''}">${nAmt ? `<span>总 <b>${skMoney(buy).replace(/^\+/, '')}</b></span>` : ''}<span>起伏 ${
       nAmt ? `<b class="${skCls(pnl)}">${skMoney(pnl)}</b>` : ''}${pct == null ? '' : `<b class="${skCls(pct)}">${nAmt ? '（' + skPct(pct) + '）' : skPct(pct)}</b>`}</span></div>`;
     box.innerHTML = head + (list.length ? list.map(it => {
         const q = quotes.get(it.c), sum = skSimSum(g, it.c, q && q.price);
@@ -1710,6 +1710,21 @@ function mountStocks(body) {
   renderMain();
   // 分组标签那排自己横向滚，这里不管
   cubeWheel(body, e => e.target.closest('.sk-groups') ? null : view === 'main' ? $('.sk-list', fMain) : view === 'search' ? $('.sk-results', fSearch) : null);
+  /* 分组的「总 / 起伏」比较敏感，平时收起来：列表已经在最顶上还继续往上滚（累计一小段，防误触）才露出来，4 秒后自己收回去。
+   * 往下滚就把累计清零；15 秒刷新重画时按 simShowUntil 保持露出 / 收起 */
+  let upAcc = 0, upTimer = null;
+  body.addEventListener('wheel', e => {
+    if (view !== 'main' || e.ctrlKey || e.target.closest('.sk-groups')) return;
+    const l = $('.sk-list', fMain);
+    if (!l || e.deltaY >= 0 || l.scrollTop > 0) { upAcc = 0; return; }
+    upAcc += -e.deltaY * (e.deltaMode === 1 ? 16 : 1);
+    if (upAcc < 200) return;
+    upAcc = 0;
+    simShowUntil = Date.now() + 4000;
+    fMain.querySelectorAll('.sk-simtot').forEach(x => x.classList.add('show'));
+    clearTimeout(upTimer);
+    upTimer = setTimeout(() => { simShowUntil = 0; fMain.querySelectorAll('.sk-simtot').forEach(x => x.classList.remove('show')); }, 4000);
+  }, { passive: true });
   loadQuotes();
   // 列表 15 秒刷新；详情页的 K 线：分钟级 15 秒一次，日线以上 60 秒一次
   let tick = 0;
@@ -1718,7 +1733,7 @@ function mountStocks(body) {
     loadQuotes();
     if (view === 'detail' && cur && (['min', '1m', '30m', '1h'].includes(tf) || tick % 4 === 0)) loadKline(true);
   }, 15 * 1000);
-  return () => { alive = false; clearInterval(timer); clearTimeout(wideTimer); clearTimeout(fullTimer); ro.disconnect(); editMo.disconnect(); removeEventListener('keydown', onKey); removeEventListener('pointerdown', closeGpop); if (chart) chart.destroy(); };
+  return () => { alive = false; clearInterval(timer); clearTimeout(upTimer); clearTimeout(wideTimer); clearTimeout(fullTimer); ro.disconnect(); editMo.disconnect(); removeEventListener('keydown', onKey); removeEventListener('pointerdown', closeGpop); if (chart) chart.destroy(); };
 }
 
 /* ===================== 经济指标 =====================

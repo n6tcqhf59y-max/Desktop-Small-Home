@@ -571,8 +571,11 @@ body.edit #editBar{transform:translate(-50%,0)}
 .sk-simform .f-p{width:90px} .sk-simform .f-a{width:90px}
 .sk-simbar .tot{white-space:nowrap;padding:1px 8px;border-radius:6px;background:rgba(255,154,60,.28);border:1px solid rgba(255,154,60,.7);color:#ffd2a8;font-weight:600}
 .sk-simbar .tot b.up{color:var(--up)} .sk-simbar .tot b.down{color:var(--down)}
-.sk-simtot{display:flex;flex-wrap:wrap;gap:4px 16px;margin:0 0 6px;padding:7px 10px;border-radius:10px;font-size:12px;font-variant-numeric:tabular-nums;
-  background:rgba(255,154,60,.12);border:1px solid rgba(255,154,60,.35);color:rgba(255,255,255,.7)}
+/* 分组的「总 / 起伏」平时收起（高度 0），列表顶上继续往上滚才加 .show 展开几秒 */
+.sk-simtot{display:flex;flex-wrap:wrap;gap:4px 16px;margin:0;padding:0 10px;max-height:0;overflow:hidden;opacity:0;border-radius:10px;font-size:12px;font-variant-numeric:tabular-nums;
+  background:rgba(255,154,60,.12);border:0 solid rgba(255,154,60,.35);color:rgba(255,255,255,.7);
+  transition:max-height .3s ease,opacity .25s ease,padding .3s ease,margin .3s ease,border-width .3s ease}
+.sk-simtot.show{max-height:80px;opacity:1;padding:7px 10px;margin:0 0 6px;border-width:1px}
 .sk-simtot b{font-size:14px;font-weight:700;color:#fff;margin-left:4px} .sk-simtot b.up{color:var(--up)} .sk-simtot b.down{color:var(--down)}
 .mod.sk-full .sk-sim{font-size:14px;margin:4px 0 8px} .mod.sk-full .sk-btn,.mod.sk-full .sk-gsel,.mod.sk-full .sk-simform input{font-size:14px}
 
