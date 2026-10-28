@@ -1351,9 +1351,19 @@ function mountStocks(body) {
   const renderList = (box = $('.sk-list', fMain)) => {
     const g = curG(), list = config.stockWatch.filter(it => skGrps(it).includes(g));
     // 列表最上面：这个分组所有模拟仓的总买入（「总」）、总盈亏（「起伏」）（不分币种，直接按数字加）。跟着列表一起转
-    let buy = 0, pnl = 0, has = false;
-    list.forEach(it => { const q = quotes.get(it.c), sum = skSimSum(g, it.c, q && q.price); if (sum && sum.amt != null) { has = true; buy += sum.amt; pnl += sum.pnl || 0; } });   // 没填金额的只算涨跌，不进总数
-    const head = has ? `<div class="sk-simtot"><span>总 <b>${skMoney(buy).replace(/^\+/, '')}</b></span><span>起伏 <b class="${skCls(pnl)}">${skMoney(pnl)}${buy ? `（${skPct(pnl / buy * 100)}）` : ''}</b></span></div>` : '';
+    /* 起伏：分组里只要有一只设了模拟买入就显示。都填了金额 → 起伏金额 + 按金额算的比例；
+     * 有只填买入价的 → 比例按每只的涨跌平均（每只一样权重），填了金额的那部分金额照样显示。「总」只统计填了金额的 */
+    let buy = 0, pnl = 0, nAmt = 0, pcts = [];
+    list.forEach(it => {
+      const q = quotes.get(it.c), sum = skSimSum(g, it.c, q && q.price);
+      if (!sum) return;
+      if (sum.pct != null) pcts.push(sum.pct);
+      if (sum.amt != null) { nAmt++; buy += sum.amt; pnl += sum.pnl || 0; }
+    });
+    const allAmt = pcts.length && nAmt === pcts.length;
+    const pct = !pcts.length ? null : allAmt && buy ? pnl / buy * 100 : pcts.reduce((x, y) => x + y, 0) / pcts.length;
+    const head = !pcts.length && !nAmt ? '' : `<div class="sk-simtot">${nAmt ? `<span>总 <b>${skMoney(buy).replace(/^\+/, '')}</b></span>` : ''}<span>起伏 ${
+      nAmt ? `<b class="${skCls(pnl)}">${skMoney(pnl)}</b>` : ''}${pct == null ? '' : `<b class="${skCls(pct)}">${nAmt ? '（' + skPct(pct) + '）' : skPct(pct)}</b>`}</span></div>`;
     box.innerHTML = head + (list.length ? list.map(it => {
         const q = quotes.get(it.c), sum = skSimSum(g, it.c, q && q.price);
         return `<div class="sk-row" data-c="${esc(it.c)}">
