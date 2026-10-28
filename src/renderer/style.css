@@ -976,8 +976,13 @@ body.tg-dragging,body.tg-dragging *{cursor:grabbing!important;user-select:none!i
 .tg-sheet .tg-img{max-width:260px;max-height:180px}
 .tg-sheet .tg-img.big{max-width:100%;max-height:none}
 /* 点开时无关的东西隐去：输入框、整个列表（这一条的字已经由上面那层接管） */
-.tg-card .tg-add,.tg-card .tg-body{transition:opacity .18s}
-.tg-card.solo .tg-add,.tg-card.solo .tg-body{opacity:0;pointer-events:none}
+.tg-card .tg-add,.tg-card .tg-body{transition:opacity .18s,visibility 0s}
+/* 淡完再 visibility:hidden，展开 / 收回那几帧不用再画它们 */
+.tg-card.solo .tg-add,.tg-card.solo .tg-body{opacity:0;visibility:hidden;pointer-events:none;transition:opacity .18s,visibility 0s .18s}
+.tg-card>.tg-sheet{will-change:transform,clip-path}
+/* 模块拉伸时每帧都要重算卡片：卡片内部隔离开，投影换成一层（两层 drop-shadow 每帧重新模糊整张卡，最吃性能） */
+.tg-card{contain:layout paint style}
+.mod.tags.sk-resize .tg-wrap{filter:drop-shadow(0 12px 18px rgba(0,0,0,.36))}
 /* 返回：全部展开后，标题「标签」往右让出位置，「‹ 返回」在左上角淡入 */
 .tg-card .sk-head{position:relative}
 .tg-card .sk-head .title{transition:margin-left .25s cubic-bezier(.3,.8,.3,1)}

@@ -3091,18 +3091,21 @@ function mountTags(body) {
     const nh = Math.max(Math.min(Math.max(h, 440), H - 16), h), nw = Math.max(Math.min(Math.max(w, nh * 1.6), W * 0.6), w);
     const tall = nh > h + 20, wide = nw > w + 20, toLeft = x + w / 2 > W / 2;
     const headBot = head.offsetTop + head.offsetHeight + 4, padB = cr.bottom - lr.bottom;
-    const moveTo = (top, bottom) => {
-      sh.style.transition = `top ${T_MOVE}ms cubic-bezier(.3,.8,.3,1),bottom ${T_MOVE}ms cubic-bezier(.3,.8,.3,1)`;
-      Object.assign(sh.style, { top: px(top), bottom: px(bottom) });
-    };
+    /* 动画尽量不碰布局：移动用 transform，往下展开 / 收回用 clip-path 露出 / 盖住，只有模块本身的拉伸走 left/top/width/height。
+     * 换算的那一下（transform 落成 top、clip 落成 bottom）都在没有过渡的同一帧里做，画面不动 */
+    const fx = (props, ms) => { sh.style.transition = props.map(k => `${k} ${ms}ms cubic-bezier(.3,.8,.3,1)`).join(','); };
+    const hS = cr.height - headBot - padB;   // 展开后（模块拉高前）纸的高度
     modEl.style.zIndex = 20;
     let t = T_FADE;
-    later(() => moveTo(headBot, cr.height - headBot - h0), t);   // ② 上移（高度不变）
+    later(() => { fx(['transform'], T_MOVE); sh.style.transform = `translateY(${headBot - top0}px)`; }, t);   // ② 上移（高度不变）
     t += T_MOVE;
     later(() => {   // ③ 往下展开 + 模块拉高
-      sh.style.transition = `bottom ${T_ROLL}ms cubic-bezier(.3,.8,.3,1)`;
+      sh.style.transition = 'none';
+      Object.assign(sh.style, { transform: '', top: px(headBot), bottom: px(padB), clipPath: `inset(0 0 ${px(hS - h0)} 0)` });
       tx.classList.remove('clip');
-      sh.style.bottom = px(padB);
+      void sh.offsetHeight;
+      fx(['clip-path'], T_ROLL);
+      sh.style.clipPath = 'inset(0 0 0 0)';
       if (tall) { resizing(true); Object.assign(modEl.style, { top: clamp(y, 8, H - nh - 8) / H * 100 + '%', height: nh / H * 100 + '%' }); }
     }, t);
     t += T_ROLL;
@@ -3113,7 +3116,7 @@ function mountTags(body) {
       }, t);
       t += T_WIDE;
     }
-    later(() => { resizing(false); sh.style.transition = ''; card.classList.add('back-on'); }, t);   // ⑤ 返回
+    later(() => { resizing(false); Object.assign(sh.style, { transition: '', clipPath: '' }); card.classList.add('back-on'); }, t);   // ⑤ 返回
 
     let closing = false;
     const close = (keep, instant) => {
@@ -3136,6 +3139,10 @@ function mountTags(body) {
         resizing(false); modEl.style.zIndex = ''; solo = null;
       };
       if (instant) { place(modEl, p); end(); if (alive) render(); return; }
+      // 列表趁现在（还隐着）按新内容重画，别挤到后面跟动画抢同一帧
+      if (alive) render();
+      const nr = !gone && list.querySelector(`.tg-row[data-fid="${it.id}"]`), nm = nr && nr.querySelector('.tg-main');
+      if (nm) nm.style.visibility = 'hidden';
       const st = modEl.style;
       let t = 200;   // 等返回隐去、标题回位
       if (wide) {
@@ -3145,24 +3152,26 @@ function mountTags(body) {
       later(() => {   // 缩矮、字缩回 3 行（bottom 按原来的卡片高度算）
         tx.scrollTop = 0;
         resizing(true); Object.assign(st, { top: p.y + '%', height: p.h + '%' });
-        sh.style.transition = `bottom ${T_ROLL}ms cubic-bezier(.3,.8,.3,1)`;
-        sh.style.bottom = px(cr.height - headBot - h0);
+        sh.style.clipPath = 'inset(0 0 0 0)';
+        void sh.offsetHeight;
+        fx(['clip-path'], T_ROLL);
+        sh.style.clipPath = `inset(0 0 ${px(hS - h0)} 0)`;   // 跟模块一起缩完时正好剩 3 行高
       }, t);
       t += T_ROLL;
       later(() => {   // 移回那一行：列表先按新内容重画好（这时还隐着），字再移过去
         resizing(false);
+        sh.style.transition = 'none';
+        Object.assign(sh.style, { bottom: px(cr.height - headBot - h0), clipPath: '' });
         tx.classList.add('clip');
-        if (alive) render();
-        const nr = !gone && list.querySelector(`.tg-row[data-fid="${it.id}"]`);
-        if (!nr) { sh.style.transition = `opacity ${T_FADE}ms`; sh.style.opacity = '0'; card.classList.remove('solo'); return; }
-        const nm = nr.querySelector('.tg-main');
-        nm.style.visibility = 'hidden';
+        if (!nr) { void sh.offsetHeight; fx(['opacity'], T_FADE); sh.style.opacity = '0'; card.classList.remove('solo'); return; }
         const c = card.getBoundingClientRect(), l = list.getBoundingClientRect();
         let r = nr.getBoundingClientRect();
         if (r.top < l.top) list.scrollTop -= l.top - r.top;
         else if (r.bottom > l.bottom) list.scrollTop += Math.min(r.top - l.top, r.bottom - l.bottom);
         r = nr.getBoundingClientRect();
-        moveTo(r.top - c.top, c.bottom - r.bottom);
+        const s0 = sh.getBoundingClientRect();
+        fx(['transform'], T_MOVE);
+        sh.style.transform = `translate(${r.left - s0.left}px,${r.top - s0.top}px)`;
         later(() => { card.classList.remove('solo'); }, T_MOVE);   // 别的东西淡回来
         later(() => { nm.style.visibility = ''; sh.remove(); }, T_MOVE + T_FADE);
       }, t);
