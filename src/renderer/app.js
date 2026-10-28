@@ -1082,7 +1082,8 @@ ${a.icon} ${a.title}`).join('');
  * 点「＋」→ 向右转到左侧面的搜索页：点某一行只是打开详情看看（不加），点行尾的 ＋ 才加进自选（加到搜索框下面选中的分组）。
  * 自选存在 config.stockWatch = [{ m: 'cn'|'hk'|'us'|'crypto', c: 代码, n: 名字, g?: [所在分组…]（没有 = 只在默认；一只可以同时在多个分组） }]，
  * 分组存 config.stockGroups = ['默认', ...]，当前看的分组 config.skGroup（'全部' 或某个分组）。
- * 模拟买入 config.skSim = { 代码: [{ id, p: 买入价 }] }，详情页 K 线上画成一条横贯的虚线。绿涨红跌 */
+ * 模拟买入按分组各记各的：config.skSimG = { 分组名（含「全部」）: { 代码: [{ id, p: 买入价 }] } }，
+ * 在哪个分组里点进详情就看 / 设哪个分组的，详情页 K 线上画成一条横贯的虚线。绿涨红跌 */
 const SK_MKT = { cn: 'A股', hk: '港股', us: '美股', crypto: '币' };
 // 详情页的周期：A股有 30 分钟 / 1 小时 K 线，港美股腾讯只给分时和日周月
 const SK_TF = {
@@ -1124,10 +1125,26 @@ const skSetGrps = (it, l) => {
   l = skGroups().filter(x => l.includes(x));   // 按分组顺序排、去重
   if (!l.length || (l.length === 1 && l[0] === SK_DEF_G)) delete it.g; else it.g = l;
 };
-const skSims = c => (config.skSim || {})[c] || [];
+// 老版本不分组的 config.skSim = { 代码: [...] } 第一次用时整体归到「默认」
+const skSimAll = () => {
+  if (!config.skSimG) {
+    config.skSimG = config.skSim && Object.keys(config.skSim).length ? { [SK_DEF_G]: config.skSim } : {};
+    config.skSim = null;
+    saveSoon(['skSimG', 'skSim']);
+  }
+  return config.skSimG;
+};
+const skSims = (g, c) => (skSimAll()[g] || {})[c] || [];
+const skSetSims = (g, c, l) => {
+  const all = { ...skSimAll() }, m = { ...(all[g] || {}) };
+  if (l.length) m[c] = l; else delete m[c];
+  if (Object.keys(m).length) all[g] = m; else delete all[g];
+  config.skSimG = all;
+  saveSoon(['skSimG']);
+};
 // 模拟买入汇总：几条买入价的平均当成本，算现价相对它的涨跌
-function skSimSum(c, price) {
-  const l = skSims(c);
+function skSimSum(g, c, price) {
+  const l = skSims(g, c);
   if (!l.length) return null;
   const cost = l.reduce((s, x) => s + x.p, 0) / l.length;
   return { cost, pct: price != null ? (price - cost) / cost * 100 : null };
@@ -1311,7 +1328,7 @@ function mountStocks(body) {
   const renderList = (box = $('.sk-list', fMain)) => {
     const g = curG(), list = g === SK_ALL ? config.stockWatch : config.stockWatch.filter(it => skGrps(it).includes(g));
     box.innerHTML = list.length ? list.map(it => {
-        const q = quotes.get(it.c), sum = skSimSum(it.c, q && q.price);
+        const q = quotes.get(it.c), sum = skSimSum(g, it.c, q && q.price);
         return `<div class="sk-row" data-c="${esc(it.c)}">
           <div class="nm"><b>${esc((q && q.name) || it.n || skCode(it))}</b><small><i class="mk mk-${it.m}">${SK_MKT[it.m]}</i>${esc(skCode(it))}${
             sum ? `<span class="sim ${sum.pct == null ? 'flat' : skCls(sum.pct)}" title="模拟持仓成本 ${skPrice(it.m, sum.cost)}">模拟 ${sum.pct == null ? '' : skPct(sum.pct)}</span>` : ''}</small></div>
@@ -1350,6 +1367,8 @@ function mountStocks(body) {
         else {
           config.stockGroups = gs.map(x => x === old ? n : x);
           config.stockWatch.forEach(it => { if (it.g) it.g = (Array.isArray(it.g) ? it.g : [it.g]).map(x => x === old ? n : x); });
+          const sims = skSimAll();
+          if (sims[old]) { const { [old]: v, ...rest } = sims; config.skSimG = { ...rest, [n]: v }; saveSoon(['skSimG']); }
         }
         if (!old || config.skGroup === old) config.skGroup = n;
         saveSoon(['stockGroups', 'stockWatch', 'skGroup']);
@@ -1365,6 +1384,7 @@ function mountStocks(body) {
   const delGroup = n => {
     config.stockWatch.forEach(it => skSetGrps(it, skGrps(it).filter(x => x !== n)));
     config.stockGroups = skGroups().filter(x => x !== n);
+    if (skSimAll()[n]) { const { [n]: _, ...rest } = skSimAll(); config.skSimG = rest; saveSoon(['skSimG']); }   // 这个分组的模拟仓一起删
     if (config.skGroup === n) config.skGroup = SK_ALL;
     saveSoon(['stockGroups', 'stockWatch', 'skGroup']);
     renderMain();
@@ -1420,7 +1440,7 @@ function mountStocks(body) {
       <div class="sk-ext"></div>
       <div class="sk-stats"></div>
       <div class="sk-sim">
-        <div class="sk-simbar"><div class="chips"></div><span class="sk-btn sim-add" title="填一个买入价，K 线上画一条虚线">＋ 模拟买入</span><span class="grp"></span></div>
+        <div class="sk-simbar"><div class="chips"></div><span class="sk-btn sim-add" title="填一个买入价，K 线上画一条虚线（只记在当前分组）">＋ 模拟买入</span><span class="grp"></span></div>
         <div class="sk-simform" hidden>
           <label>买入价<input type="number" step="any" min="0" class="f-p"></label>
           <span class="sk-btn pri f-ok">确定</span><span class="sk-btn f-no">取消</span>
@@ -1457,18 +1477,16 @@ function mountStocks(body) {
   const markTf = () => fDet.querySelectorAll('.sk-tfs i').forEach(i => i.classList.toggle('on', i.dataset.v === tf));
 
   /* 模拟买入栏：左边每条买入价一个标签（现价相对它的涨跌，✕ 删），右边是分组按钮（已自选）或「加到 当前分组」（还没加）。
-   * 记录存 config.skSim[代码]，不跟自选绑：没加自选的也能先记 */
+   * 记录按当前分组存（skSimG[分组][代码]），换个分组进来是另一套；不跟自选绑：没加自选的也能先记 */
   const renderSim = () => {
-    const it = cur, q = quotes.get(it.c), price = q && q.price, list = skSims(it.c);
+    const it = cur, g = curG(), q = quotes.get(it.c), price = q && q.price, list = skSims(g, it.c);
     $('.chips', fDet).innerHTML = list.length ? list.map(r => `<span class="rec" data-id="${r.id}">买入 ${skPrice(it.m, r.p)}${
       price == null ? '' : ` <b class="${skCls(price - r.p)}">${skPct((price - r.p) / r.p * 100)}</b>`}<i class="x" title="删除这条线">✕</i></span>`).join('')
-      : '<span class="tip">模拟买入：填一个买入价，K 线上画一条虚线</span>';
+      : `<span class="tip">「${esc(g)}」里的模拟买入：填一个买入价，K 线上画一条虚线</span>`;
     fDet.querySelectorAll('.chips .rec .x').forEach(x => x.onclick = () => {
       const id = +x.parentNode.dataset.id;
-      const rest = skSims(it.c).filter(r => r.id !== id);
-      config.skSim = { ...(config.skSim || {}) };
-      if (rest.length) config.skSim[it.c] = rest; else delete config.skSim[it.c];
-      saveSoon(['skSim']); renderSim();
+      skSetSims(g, it.c, skSims(g, it.c).filter(r => r.id !== id));
+      renderSim();
     });
     if (chart) chart.setMarks(list);
   };
@@ -1512,8 +1530,7 @@ function mountStocks(body) {
     $('.f-ok', form).onclick = () => {
       const p = +fP.value;
       if (!(p > 0)) return fP.focus();
-      config.skSim = { ...(config.skSim || {}), [cur.c]: [...skSims(cur.c), { id: Date.now(), p }] };
-      saveSoon(['skSim']);
+      skSetSims(curG(), cur.c, [...skSims(curG(), cur.c), { id: Date.now(), p }]);
       close(); renderSim();
     };
     form.onkeydown = e => {
