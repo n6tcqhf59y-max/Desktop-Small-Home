@@ -1,12 +1,14 @@
-// 新闻模块的数据：财经 / 国际 / 国内 / 热点 × 今日 / 昨日 / 前日 / 近一周 / 近一月
+// 新闻模块的数据：只留跟股票有关的 —— 按话题（美联储 / 财报 / AI / 美国 / 科技 / 宏观 / 行情）× 今日 / 昨日 / 前日 / 近一周 / 近一月
 //
 // 来源（都是免费公开接口，国内直连）：
-//   华尔街见闻 7x24 快讯，只拉 score=2（编辑标的「重要」），每条带频道（A股 / 美股 / 外汇 / 商品…）
-//   新浪财经 7x24，只拉「焦点」标签（tag_id=9），每条带 国际 / 宏观 / 公司 / 市场 标签
-//   百度热搜、今日头条热榜：只有「此刻」的榜单，没有历史 → 每次拉取都记下来，自己攒历史
+//   华尔街见闻 7x24 快讯：全球频道只拉 score=2（编辑标的「重要」），美股频道全拉（大厂财报细节多在 score=1）
+//   新浪财经 7x24，只拉「焦点」标签（tag_id=9）
+//   华尔街见闻财经日历：议息会议、大厂财报电话会、中期选举、CPI / 非农这些「什么时候」，带预期 / 前值 / 前瞻
 //
-// 「重大」怎么排：两家快讯都只给了「重要/焦点」这一档，一天还有七八十条，撑不起「近一个月重大新闻」。
-// 所以自己打分：来源标记 + 两家都报了同一件事（标题字面相似）加分 + 命中「会动市场」的关键词加分；
+// 过滤：标题 + 正文一个话题都没命中的不要（体育、娱乐、国内时政就是这么筛掉的），期货 / 金价的盘中跳价也不要。
+// 话题在 view 时现算，存档里的老条目改了规则也跟着生效。
+//
+// 「重大」怎么排：来源标记 + 两家都报了同一件事（标题字面相似）加分 + 命中「会动市场」的关键词加分 + 重点话题加分；
 // 一周 / 一月只取分数最高的那些。
 //
 // 存档放 userData/news.json，保留 32 天；第一次运行要往回翻一个月（两家合计约 50 次请求），后台慢慢补。
@@ -21,16 +23,15 @@ const DAY = 86400e3;
 
 let FILE = null;
 let items = [];                         // 快讯存档，按时间倒序
-let hot = {};                           // 热榜存档：key → { w, url, src, first, last, days: { 'YYYY-MM-DD': 当天最好名次 } }
-let liveHot = [];                       // 最近一次拉到的热榜（「今日」直接显示这个，保持榜单原顺序）
-let fetchedAt = 0, hotAt = 0, backfilling = false, refreshing = null;
+let cal = [], calAt = 0;                // 财经日历（前 3 天到后 10 天），半小时拉一次
+let fetchedAt = 0, backfilling = false, refreshing = null;
 
 /* ---------------- 存档读写 ---------------- */
 function init(dir) {
   FILE = path.join(dir, 'news.json');
   try {
     const j = JSON.parse(fs.readFileSync(FILE, 'utf8'));
-    items = j.items || []; hot = j.hot || {}; liveHot = j.liveHot || [];
+    items = j.items || [];
   } catch {}
 }
 let saveTimer = null;
@@ -40,36 +41,55 @@ function save() {
   saveTimer = setTimeout(() => {
     try {
       fs.mkdirSync(path.dirname(FILE), { recursive: true });
-      fs.writeFileSync(FILE + '.tmp', JSON.stringify({ items, hot, liveHot }));
+      fs.writeFileSync(FILE + '.tmp', JSON.stringify({ items }));
       fs.renameSync(FILE + '.tmp', FILE);
     } catch {}
   }, 1000);
 }
 
 /* ---------------- 分类 / 打分 ---------------- */
-const RE_CN = /中国|我国|国务院|国常会|政治局|中共中央|党中央|发改委|财政部|商务部|工信部|证监会|金融监管总局|人民银行|外交部|国台办|国家统计局|海关总署|A股|沪指|深成指|创业板|科创板|北交所|港股|恒指|人民币|北京|上海|深圳|广州|杭州|香港|台湾|新华社|央视|人民日报|新闻联播|国庆|全国/;
-// 国际新闻里常顺带出现「中央」「全国」之类的词；已经判成国际的，要有这些明确指向中国的词才同时算国内
-const RE_CN_STRONG = /中国|我国|中方|国务院|国常会|政治局|中共中央|外交部|商务部|发改委|财政部|证监会|人民银行|国台办|A股|沪指|深成指|港股|恒指|人民币/;
-const RE_INTL = /美国|美联储|美股|纳指|道指|标普|特朗普|白宫|国会|贝森特|鲍威尔|欧洲|欧盟|欧元区|欧央行|英国|英央行|日本|日央行|日元|韩国|朝鲜|俄罗斯|普京|乌克兰|泽连斯基|以色列|伊朗|沙特|也门|胡塞|中东|加沙|哈马斯|黎巴嫩|叙利亚|土耳其|印度|德国|法国|意大利|加拿大|澳大利亚|澳洲|巴西|越南|英伟达|苹果|微软|谷歌|亚马逊|Meta|特斯拉|马斯克|OpenAI|Anthropic|博通|甲骨文|OPEC|联合国|北约|G7|G20|IMF|世界银行|国际能源署/;
-const RE_MKT = /股|指数|涨|跌|利率|降息|加息|美联储|央行|降准|LPR|CPI|PPI|PMI|GDP|非农|就业|失业|通胀|国债|美债|债券|收益率|汇率|美元|人民币|日元|欧元|原油|油价|布伦特|WTI|黄金|金价|白银|铜|大宗|关税|贸易|出口|进口|财政|货币|流动性|IPO|基金|期货|比特币|加密|半导体|芯片|业绩|财报|营收|净利|融资|并购|评级|楼市|房价|消费|零售/;
-// 命中越多越「大」：政策、利率、战争、关税、领导人、市场剧烈波动
-const RE_BIG = /美联储|议息|利率决议|降息|加息|降准|LPR|非农|CPI|PCE|GDP|关税|制裁|出口管制|战争|开战|停火|空袭|导弹|袭击|政治局|国常会|国务院|证监会|特别国债|OPEC|鲍威尔|特朗普|普京|习近平|熔断|暴跌|暴涨|大涨|大跌|历史新高|创纪录|违约|破产|地震|大选|峰会|协议|谈判|战略石油储备|外汇干预/g;
-const MKT_CHANNELS = /a-stock|us-stock|hk-stock|forex|commodity|gold|oil|bond/;
+// 话题：命中哪个算哪个，可以同时属于几个。顺序就是界面上筛选条的顺序
+const BIG_CO = '英伟达|苹果|微软|谷歌|Alphabet|Meta|亚马逊|特斯拉|博通|甲骨文|台积电|AMD|英特尔|奈飞|高通|美光|Palantir|CoreWeave|超微|ARM|阿斯麦|ASML|SK海力士|三星电子|铠侠|阿里|腾讯|百度|小米|拼多多|京东|美团';
+const BIG_FIN = '伯克希尔|摩根大通|高盛|摩根士丹利|美国银行|花旗|富国银行';   // 只算财报，不算科技
+const TOPICS = [
+  ['fed', '美联储', /美联储|FOMC|鲍威尔|沃什|联邦基金利率|点阵图|褐皮书/],
+  ['earn', '财报', new RegExp('(?:' + BIG_CO + '|' + BIG_FIN + ').{0,20}(?:财报|季报|季度|财季|营收|收入|净利|利润|每股收益|EPS|业绩|指引|资本支出|电话会)|(?:财报|季报|财季).{0,12}(?:' + BIG_CO + '|' + BIG_FIN + ')|美股.{0,6}财报|财报季')],
+  ['ai', 'AI', /(?<![A-Za-z])AI(?![A-Za-z])|AGI|人工智能|大模型|智能体|OpenAI|Anthropic|ChatGPT|Claude|Gemini|GPT|Sora|xAI|Grok|DeepSeek|Kimi|月之暗面|智谱|千问|奥特曼|Altman|黄仁勋|阿莫代|Amodei|扎克伯格|皮查伊|纳德拉|哈萨比斯|苏姿丰|算力|数据中心|GPU|HBM|推理芯片/],
+  ['us', '美国', /中期选举|美国.{0,4}(?:选举|大选|选情)|特朗普|白宫|国会|众议院|参议院|共和党|民主党|贝森特|万斯|政府停摆|关税|行政令|美国财长|美国商务部|美国.{0,6}出口管制/],
+  ['tech', '科技', new RegExp('芯片|半导体|存储|DRAM|NAND|光刻|晶圆|先进制程|机器人|自动驾驶|Robotaxi|量子计算|卫星|星链|SpaceX|发布会|' + BIG_CO)],
+  ['macro', '宏观', /CPI|PCE|PPI|非农|GDP|PMI|ISM|就业|失业|通胀|美债|国债收益率|美元指数|央行|利率决议|降息|加息|降准|LPR|OPEC|国际能源署|IMF|经济衰退|软着陆/],
+  ['mkt', '行情', /美股收盘|美股盘前|美股开盘|美股三大|纳指|纳斯达克|标普500|道指|费城半导体|A股收评|A股三大|午评|港股收盘|恒生指数收|恒生科技|全球市场|VIX|恐慌指数/],
+];
+const TOPIC_KEYS = TOPICS.map(t => t[0]);
+const FOCUS = new Set(['fed', 'earn', 'ai', 'us']);   // 重点盯的话题，排序加分；不在这几个话题里的还得分数够 MIN_W 才留
+const MIN_W = 2;
+// 盘中跳价、指数播报、成交额、逆回购日报这类：天天几十条，看了也没用（收盘 / 收评留着）
+const RE_TICK = /现报\d|(?:涨|跌)幅扩大至|^(?:创业板指|沪指|深成指|上证指数|深证成指|恒生科技指数|恒生指数|科创50|北证50|中证\d+|沪深300)(?:涨|跌|盘中|日内|放量|早盘|午盘)|逆回购协议|SOFR|银行存款\d|南向资金|北向资金|连续主力合约日内|期货主力合约|(?:突破|失守|跌破|站上)\d[\d,.]*(?:美元|元|点)|日内(?:涨|跌)幅?达?\d|成交额(?:超|突破)\d|融资余额|净投放|净回笼|^提醒：|日内请重点关注|要闻汇总|要闻速递/;
+// 跟股票无关、但正文里常顺带提到「芯片」「AI」之类的：党政宣传、体育、娱乐
+const RE_JUNK = /人民日报|新闻联播|党建|从严治党|纪律|巡视|姆巴佩|皇马|足球|球员|NBA|奥运|电影|票房|明星|综艺|演唱会/;
+// 没点名大厂的美股财报：「第三季度营收…预估…」这种格式
+const RE_EARN = /[一二三四]季度.{0,12}(?:营收|收入|每股收益).{0,40}预估|财报超预期|业绩超预期|业绩指引/;
 
+// 先看标题；标题一个都没命中才看正文
+function topics(it) {
+  if (RE_TICK.test(it.title) || RE_JUNK.test(it.title)) return [];
+  if (RE_EARN.test(it.title + ' ' + it.sum)) {
+    const t = TOPICS.filter(([k, , re]) => k !== 'earn' && re.test(it.title)).map(t => t[0]);
+    return ['earn', ...t];
+  }
+  const hit = text => TOPICS.filter(([, , re]) => re.test(text)).map(t => t[0]);
+  const t = hit(it.title);
+  // 美联储 / 美国这两个在正文里太常被顺带提到，只认标题
+  return t.length || !it.sum ? t : hit(it.sum).filter(k => k !== 'fed' && k !== 'us');
+}
+
+// 命中越多越「大」：政策、利率、战争、关税、领导人、市场剧烈波动
+const RE_BIG = /美联储|议息|FOMC|沃什|中期选举|指引|利率决议|降息|加息|降准|LPR|非农|CPI|PCE|GDP|关税|制裁|出口管制|战争|开战|停火|空袭|导弹|袭击|政治局|国常会|国务院|证监会|特别国债|OPEC|鲍威尔|特朗普|普京|习近平|熔断|暴跌|暴涨|大涨|大跌|历史新高|创纪录|违约|破产|地震|大选|峰会|协议|谈判|战略石油储备|外汇干预/g;
 function weigh(it) {
   const text = it.title + ' ' + it.sum;
   const big = new Set(text.match(RE_BIG) || []).size;
-  return (it.w0 || 0) + Math.min(big, 3) + (it.dup ? 2 : 0);
-}
-
-function classify(it, tags = [], channels = []) {
-  const text = it.title + ' ' + it.sum;
-  const cats = new Set();
-  if (tags.includes('国际') || RE_INTL.test(text)) cats.add('intl');
-  if (RE_CN.test(text) && (!cats.has('intl') || RE_CN_STRONG.test(text))) cats.add('cn');
-  if (tags.some(t => /宏观|市场|公司/.test(t)) || channels.some(c => MKT_CHANNELS.test(c)) || RE_MKT.test(text)) cats.add('mkt');
-  if (!cats.size) cats.add('mkt');   // 两家都是财经快讯，分不出国别的至少归到市场
-  return [...cats];
+  const focus = topics(it).filter(k => FOCUS.has(k)).length;
+  return (it.w0 || 0) + Math.min(big, 3) + (it.dup ? 2 : 0) + Math.min(focus, 2) * 0.75;
 }
 
 // 「【标题】正文」拆开；没有【】的整段当标题，太长就截
@@ -99,7 +119,6 @@ function ingest(list) {
     const twin = items.find(x => Math.abs(x.t - it.t) < 3 * 3600e3 && x.src !== it.src && similar(x, it));
     if (twin) {
       twin.ids.push(it.ids[0]); twin.dup = true;
-      twin.cats = [...new Set([...twin.cats, ...it.cats])];
       if (!twin.sum && it.sum) twin.sum = it.sum;
       twin.w = weigh(twin);
       continue;
@@ -114,13 +133,13 @@ function ingest(list) {
 }
 
 /* ---------------- 快讯来源 ---------------- */
-async function wscnPage(cursor) {
-  const j = JSON.parse(await get(`https://api-one-wscn.awtmt.com/apiv1/content/lives?channel=global-channel&limit=100&score=2${cursor ? '&cursor=' + cursor : ''}`, DIRECT));
-  const list = (j.data.items || []).filter(x => !x.is_calendar && !/^提醒：|日内请重点关注/.test((x.title || '') + (x.content_text || ''))).map(x => {
+// channel：global-channel 只要 score=2；us-stock-channel 全要（大厂财报的明细多是 score=1），靠话题过滤
+async function wscnPage(cursor, channel = 'global-channel') {
+  const all = channel !== 'global-channel';
+  const j = JSON.parse(await get(`https://api-one-wscn.awtmt.com/apiv1/content/lives?channel=${channel}&limit=100${all ? '' : '&score=2'}${cursor ? '&cursor=' + cursor : ''}`, DIRECT));
+  const list = (j.data.items || []).filter(x => !x.is_calendar && !/^提醒：|日内请重点关注|要闻汇总/.test((x.title || '') + (x.content_text || ''))).map(x => {
     const s = x.title ? { title: x.title, sum: x.content_text || '' } : split(x.content_text);
-    const it = { ids: ['w' + x.id], t: x.display_time * 1000, title: s.title, sum: s.sum.slice(0, 400), url: x.uri, src: '华尔街见闻', w0: 2 };
-    it.cats = classify(it, [], x.channels || []);
-    return it;
+    return { ids: ['w' + x.id], t: x.display_time * 1000, title: s.title, sum: s.sum.slice(0, 400), url: x.uri, src: '华尔街见闻', w0: x.score >= 2 ? 2 : 1 };
   });
   return { list, next: j.data.next_cursor };
 }
@@ -129,23 +148,23 @@ async function sinaPage(page) {
   const j = JSON.parse(await get(`https://zhibo.sina.com.cn/api/zhibo/feed?page=${page}&page_size=100&zhibo_id=152&tag_id=9&dire=f&dpc=1`, DIRECT));
   const list = (j.result.data.feed.list || []).map(x => {
     const s = split(x.rich_text);
-    const tags = (x.tag || []).map(t => t.name);
-    const it = { ids: ['s' + x.id], t: new Date(x.create_time.replace(' ', 'T') + '+08:00').getTime(), title: s.title, sum: s.sum.slice(0, 400),
+    return { ids: ['s' + x.id], t: new Date(x.create_time.replace(' ', 'T') + '+08:00').getTime(), title: s.title, sum: s.sum.slice(0, 400),
       url: x.docurl || 'https://finance.sina.com.cn/7x24/', src: '新浪财经', w0: 1.5 };
-    it.cats = classify(it, tags);
-    return it;
   });
   return { list };
 }
 
 // 一家来源往回翻，翻到 stopT 之前或者撞上已经有的为止
+// name：wscn = 华尔街见闻全球频道，wus = 华尔街见闻美股频道（同一套 id），sina = 新浪
 async function crawl(name, stopT, maxPages) {
   const known = new Set(items.filter(x => x.ids.some(id => id[0] === name[0])).flatMap(x => x.ids));
+  const page = { wscn: c => wscnPage(c), wus: c => wscnPage(c, 'us-stock-channel') }[name];
   let cursor = '', added = 0;
   for (let p = 1; p <= maxPages; p++) {
-    const r = name === 'wscn' ? await wscnPage(cursor) : await sinaPage(p);
+    const r = page ? await page(cursor) : await sinaPage(p);
     if (!r.list.length) break;
-    const seen = r.list.some(x => known.has(x.ids[0]));
+    // 美股频道和全球频道共用 id，混着已有的是常态，整页都见过才停
+    const seen = name === 'wus' ? r.list.every(x => known.has(x.ids[0])) : r.list.some(x => known.has(x.ids[0]));
     added += ingest(r.list);
     if (seen || r.list[r.list.length - 1].t < stopT) break;
     cursor = r.next;
@@ -153,46 +172,32 @@ async function crawl(name, stopT, maxPages) {
   return added;
 }
 
-/* ---------------- 热榜 ---------------- */
+/* ---------------- 财经日历 ---------------- */
 const dayKey = t => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 
-async function baiduHot() {
-  const j = JSON.parse(await get('https://top.baidu.com/api/board?platform=wise&tab=realtime', DIRECT));
-  const card = (j.data.cards || [])[0] || {};
-  const list = (card.content && card.content[0] && card.content[0].content) || card.content || [];
-  return list.filter(x => x.word && !x.isTop)
-    .map((x, i) => ({ w: x.word, url: `https://www.baidu.com/s?wd=${encodeURIComponent(x.word)}`, src: '百度', rank: i + 1 }));
-}
-async function toutiaoHot() {
-  const j = JSON.parse(await get('https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc', DIRECT));
-  return (j.data || []).filter(x => x.Title).map((x, i) => ({
-    w: x.Title, url: (String(x.Url || '').match(/^https:\/\/www\.toutiao\.com\/trending\/\d+\//) || [x.Url])[0], src: '头条', rank: i + 1,
-    heat: +x.HotValue || 0,
-  }));
-}
-
-async function refreshHot() {
-  const [b, t] = await Promise.allSettled([baiduHot(), toutiaoHot()]);
-  const lists = [b, t].filter(r => r.status === 'fulfilled').map(r => r.value);
-  if (!lists.length) return;
-  // 两个榜交错合并（第 1 名、第 1 名、第 2 名…），同一话题只留一条
-  const merged = [], len = Math.max(...lists.map(l => l.length));
-  for (let i = 0; i < len; i++) for (const l of lists) {
-    const x = l[i];
-    if (!x || merged.some(y => similar({ title: y.w }, { title: x.w }))) continue;
-    merged.push({ ...x, rank: merged.length + 1 });
-  }
-  liveHot = merged;
-  const now = Date.now(), today = dayKey(now);
-  for (const x of merged) {
-    const k = norm(x.w);
-    const h = hot[k] || (hot[k] = { w: x.w, url: x.url, src: x.src, first: now, days: {} });
-    h.last = now;
-    h.days[today] = Math.min(h.days[today] || 999, x.rank);
-  }
-  const cut = now - KEEP_DAYS * DAY;
-  for (const k of Object.keys(hot)) if (hot[k].last < cut) delete hot[k];
-  hotAt = now;
+// 只要 importance ≥ 3 的；FOMC 的上限 / 下限两条并成一条，写成区间
+async function refreshCal() {
+  const s = Math.floor(Date.now() / 1000) - 3 * 86400, e = s + 13 * 86400;   // 跨度太大（一个半月）接口会返回空
+  const j = JSON.parse(await get(`https://api-one-wscn.awtmt.com/apiv1/finance/macrodatas?start=${s}&end=${e}`, DIRECT));
+  const raw = (j.data && j.data.items) || [];
+  cal = raw.filter(x => x.importance >= 3 && x.public_date && !/FOMC利率决策\(下限\)/.test(x.title)).map(x => {
+    let { title, actual, forecast, previous } = x;
+    if (/FOMC利率决策\(上限\)/.test(title)) {
+      const lo = raw.find(y => /FOMC利率决策\(下限\)/.test(y.title) && y.public_date === x.public_date);
+      title = 'FOMC 利率决议';
+      if (lo) { const r = (a, b) => a && b ? `${a}-${b}` : b; actual = r(lo.actual, actual); forecast = r(lo.forecast, forecast); previous = r(lo.previous, previous); }
+    }
+    // 数据类事件标题里没国家（「央行政策利率」「10月CPI同比」），补上；美国的不补，默认就是看美国
+    if (x.country && x.country !== '美国' && !title.includes(x.country) && /利率|CPI|PPI|GDP|PMI|PCE|失业|就业|零售|出口|进口|央行/.test(title)) title = x.country + ' ' + title;
+    // 没有具体时刻的事件接口给的是 12:02 或 00:00，界面上不显示时刻
+    const d = new Date(x.public_date * 1000), hm = d.getHours() * 100 + d.getMinutes();
+    const it = { t: x.public_date * 1000, allDay: hm === 1202 || hm === 0, title, country: x.country, unit: x.unit || '', actual, forecast, previous,
+      sum: String(x.foresight || '').trim(), url: x.uri || 'https://wallstreetcn.com/calendar', star: x.importance };
+    it.tags = topics({ title: x.country + ' ' + title, sum: '' });
+    if (/央行|利率/.test(title) && !it.tags.includes('macro')) it.tags.push('macro');
+    return it;
+  }).sort((a, b) => a.t - b.t);
+  calAt = Date.now();
 }
 
 /* ---------------- 刷新 ---------------- */
@@ -201,7 +206,8 @@ async function refresh() {
   const now = Date.now();
   const firstRun = !items.length;
   const stopT = firstRun ? now - 3 * DAY : now - KEEP_DAYS * DAY;
-  await Promise.allSettled([crawl('wscn', stopT, firstRun ? 4 : 20), crawl('sina', stopT, firstRun ? 6 : 30), refreshHot()]);
+  await Promise.allSettled([crawl('wscn', stopT, firstRun ? 4 : 20), crawl('wus', stopT, firstRun ? 3 : 10), crawl('sina', stopT, firstRun ? 6 : 30),
+    now - calAt > 30 * 60e3 ? refreshCal() : null]);
   fetchedAt = now;
   save();
   const oldest = items.length ? items[items.length - 1].t : now;
@@ -253,53 +259,40 @@ function pickTop(list, range) {
 
 function dayStart(offset) { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - offset); return d.getTime(); }
 
-function hotView(range) {
-  if (range === 'today') return { list: liveHot.map(x => ({ title: x.w, url: x.url, src: x.src, rank: x.rank, heat: x.heat || 0 })) };
-  let list;
-  if (range === 'd1' || range === 'd2') {
-    const k = dayKey(dayStart(RANGES[range]));
-    list = Object.values(hot).filter(h => h.days[k]).map(h => ({ h, s: h.days[k] })).sort((a, b) => a.s - b.s)
-      .map(({ h, s }) => ({ title: h.w, url: h.url, src: h.src, rank: s }));
-  } else {
-    // 一周 / 一月：每天上榜按名次给分（第 1 名 50 分，第 50 名 1 分）累加，上榜天数多、名次高的排前面
-    const from = dayStart(RANGES[range] - 1);
-    list = Object.values(hot).map(h => {
-      const days = Object.entries(h.days).filter(([d]) => new Date(d + 'T00:00').getTime() >= from);
-      return { h, s: days.reduce((a, [, r]) => a + Math.max(1, 51 - r), 0), n: days.length };
-    }).filter(x => x.n).sort((a, b) => b.s - a.s).slice(0, TOP[range])
-      .map(({ h, n }, i) => ({ title: h.w, url: h.url, src: h.src, rank: i + 1, days: n }));
-  }
-  const since = Object.values(hot).reduce((a, h) => Math.min(a, h.first), Date.now());
-  const note = !list.length || since > dayStart(range === 'd1' ? 1 : range === 'd2' ? 2 : RANGES[range] - 1)
-    ? `热榜没有历史接口，从 ${dayKey(since).slice(5)} 开始自己记录` : '';
-  return { list, note };
+// 日程：今日 = 三小时前起往后一周（没公布的 + 刚公布的）；昨日 / 前日 = 当天的（看结果）；一周 / 一月不给
+function calView(topic, range) {
+  let from, to;
+  if (range === 'today') { from = Date.now() - 3 * 3600e3; to = dayStart(-8); }
+  else if (range === 'd1' || range === 'd2') { from = dayStart(RANGES[range]); to = from + DAY; }
+  else return [];
+  return cal.filter(x => x.t >= from && x.t < to && (topic === 'all' || x.tags.includes(topic))).slice(0, 30);
 }
 
-function view(cat, range) {
-  if (cat === 'hot') return hotView(range);
+function view(topic, range) {
   let from, to = Infinity;
   if (range === 'week' || range === 'month') from = dayStart(RANGES[range] - 1);
   else { from = dayStart(RANGES[range]); to = from + DAY; }
-  let list = items.filter(x => x.t >= from && x.t < to && (cat === 'all' || x.cats.includes(cat)));
+  // 话题和分数都现算：存档里的老条目按新规则走
+  let list = items.filter(x => x.t >= from && x.t < to).map(x => ({ x, t: x.t, tags: topics(x), w: weigh(x) }))
+    .filter(o => o.tags.length && (o.w >= MIN_W || o.tags.some(k => FOCUS.has(k))) && (topic === 'all' || o.tags.includes(topic)));
   if (TOP[range]) list = pickTop(list, range);
   const oldest = items.length ? items[items.length - 1].t : Date.now();
-  // 不分类（all）时顺带给这段时间的热搜前几名，界面放在列表最上面
-  const h = cat === 'all' ? hotView(range) : null;
   return {
-    hot: h ? h.list.slice(0, 5) : undefined, hotNote: h ? h.note : undefined,
-    list: list.map(x => ({ t: x.t, title: x.title, sum: x.sum, url: x.url, src: x.dup ? '多家报道' : x.src, w: x.w })),
+    cal: calView(topic, range),
+    list: list.map(({ x, tags, w }) => ({ t: x.t, title: x.title, sum: x.sum, url: x.url, src: x.dup ? '多家报道' : x.src, w, tags })),
     note: backfilling && oldest > from ? '正在补拉更早的新闻…' : '',
   };
 }
 
-/** 取某个分类（all = 不分类，全部放一起）某个时间段的新闻。10 分钟内拉过就直接用存档 */
-async function news(cat = 'all', range = 'today') {
+/** 取某个话题（all = 全部）某个时间段的新闻 + 日程。10 分钟内拉过就直接用存档 */
+async function news(topic = 'all', range = 'today') {
   if (Date.now() - fetchedAt > 10 * 60e3) {
     if (!refreshing) refreshing = refresh().finally(() => { refreshing = null; });
     if (!items.length || !fetchedAt) await refreshing;   // 刚启动：等第一次拉完；之后先返回存档，后台刷新
   }
-  if (!items.length && !liveHot.length) throw new Error('取不到新闻');
-  return { ...view(cat, RANGES[range] == null ? 'today' : range), updated: fetchedAt || null, busy: backfilling || !!refreshing };
+  if (!items.length && !cal.length) throw new Error('取不到新闻');
+  if (!TOPIC_KEYS.includes(topic)) topic = 'all';
+  return { ...view(topic, RANGES[range] == null ? 'today' : range), updated: fetchedAt || null, busy: backfilling || !!refreshing };
 }
 
 module.exports = { init, news };
