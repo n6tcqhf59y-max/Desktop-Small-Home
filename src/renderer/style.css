@@ -889,9 +889,10 @@ body.edit .sk-fs{display:none}
 .sp-it .acts a[data-go="game"]{background:rgba(29,66,138,.75)}
 .sp-it .acts a[data-go="game"]:hover{background:rgba(29,66,138,1)}
 /* ---- 新闻五个时间段 = 五面棱柱、壁纸预览 = 四面立方体（spinner()）：面透明，只转内容；转动中途裁在卡片 / 预览框里 ---- */
-.mod.news .stage .nw-face,.mod.wallpaper .stage .wp-side{background:none;backdrop-filter:none;border:none;box-shadow:none;border-radius:0;padding:0}
+.mod.news .stage .nw-face,.mod.news .stage .nw-tface,.mod.wallpaper .stage .wp-side{background:none;backdrop-filter:none;border:none;box-shadow:none;border-radius:0;padding:0}
 .mod.news .nw-stage{margin:0 -14px;overflow:hidden;border-radius:0 0 23px 23px}
 .mod.news .nw-face .list{margin:0}
+.mod.news .nw-inner{overflow:hidden}
 .wp-stage{flex:1;min-height:60px;border-radius:16px;overflow:hidden}
 .wp-stage .wp-busy{z-index:2}
 

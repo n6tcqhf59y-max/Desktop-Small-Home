@@ -2273,19 +2273,25 @@ function mountNews(body) {
   const calMore = new Set();   // 日程展开了全部的时间段
   const range = () => { const v = (config.tabs || {}).newsRange; return NW_RANGES.some(r => r[0] === v) ? v : 'today'; };
   const topic = () => { const v = (config.tabs || {}).newsTopic; return NW_TOPICS.some(r => r[0] === v) ? v : 'all'; };
-  const key = g => topic() + '|' + g;
+  const key = (g, t = topic()) => t + '|' + g;
   const theme = () => NW_THEMES.some(t => t[0] === config.newsTheme) ? config.newsTheme : 'glass';
   const showCal = () => config.newsCal !== false;
 
-  // 五个时间段是一个五面棱柱，切换时转过去；每面有自己的列表，滚动位置互不影响
+  // 两层立方体：外层五个时间段（五面棱柱），每个时间段面里再套一个八面的话题棱柱；每个话题面有自己的列表，滚动位置互不影响
   body.innerHTML = `<div class="nw-main">
     <div class="sk-head"><span class="title">新闻</span><span class="time"></span></div>
     <div class="nw-range">${NW_RANGES.map(([v, n]) => `<i data-r="${v}">${n}</i>`).join('')}</div>
     <div class="nw-topic">${NW_TOPICS.map(([v, n]) => `<i data-t="${v}">${n}</i>`).join('')}</div>
-    <div class="stage nw-stage"><div class="cube">${NW_RANGES.map(([v]) => `<div class="face nw-face" data-r="${v}"><ul class="list news"></ul></div>`).join('')}</div></div></div>`;
+    <div class="stage nw-stage"><div class="cube">${NW_RANGES.map(([v]) => `<div class="face nw-face" data-r="${v}"><div class="stage nw-inner"><div class="cube">${NW_TOPICS.map(([t]) => `<div class="face nw-tface" data-t="${t}"><ul class="list news"></ul></div>`).join('')}</div></div></div>`).join('')}</div></div></div>`;
   const main = $('.nw-main', body);
   const faces = [...body.querySelectorAll('.nw-face')];
   const spin = spinner($('.nw-stage', body), faces);
+  const tfaces = {}, spinIn = {};   // 时间段 → 它里面的话题面 / 话题棱柱
+  faces.forEach((f, i) => {
+    const g = NW_RANGES[i][0];
+    tfaces[g] = [...f.querySelectorAll('.nw-tface')];
+    spinIn[g] = spinner($('.nw-inner', f), tfaces[g]);
+  });
   const { el: cfg, place: placeCfg, dispose: disposeCfg } = modCfg(body);
 
   const renderCfg = () => {
@@ -2300,11 +2306,12 @@ function mountNews(body) {
   };
 
   const tagName = k => (NW_TOPICS.find(t => t[0] === k) || [, ''])[1];
+  let curT = 'all';   // 正在画的那一面的话题（renderFace 里设置）
   const newsItem = (n, k, g) => {
     const imp = n.w >= 5 ? '<em class="imp big">重大</em>' : n.w >= 3.5 ? '<em class="imp">重要</em>' : '';
     const when = g === 'week' || g === 'month' ? `${nwMd(n.t)} ${nwHm(n.t)}` : nwHm(n.t);
     // 话题标签：选了某个话题时不再重复标它
-    const tags = (n.tags || []).filter(t => t !== topic()).slice(0, 2).map(t => `<b class="tg">${tagName(t)}</b>`).join('');
+    const tags = (n.tags || []).filter(x => x !== curT).slice(0, 2).map(t => `<b class="tg">${tagName(t)}</b>`).join('');
     const isOpen = open.has(n.url);
     return `<li class="nw-it ${isOpen ? 'open' : ''}" data-k="${k}">
       <div class="tt">${imp}${esc(n.title)}</div><span>${tags}${esc(n.src)} · ${when}</span>
@@ -2323,73 +2330,84 @@ function mountNews(body) {
   };
 
   // 画某个时间段那一面（保持它自己的滚动位置）
-  const renderFace = g => {
-    const r = cache[key(g)], box = $('.list', faces[NW_RANGES.findIndex(x => x[0] === g)]);
+  const renderFace = (g, t) => {
+    const k = key(g, t), r = cache[k], box = $('.list', tfaces[g][NW_TOPICS.findIndex(x => x[0] === t)]);
     const list = r ? r.list : [], calAll = r && showCal() ? r.cal || [] : [];
-    const cal = calMore.has(g) ? calAll : calAll.slice(0, NW_CAL_FOLD);
+    const cal = calMore.has(k) ? calAll : calAll.slice(0, NW_CAL_FOLD);
     const keep = box.scrollTop;
+    curT = t;
     box.innerHTML = !r ? '<div class="empty">加载中…</div>' : `${
       cal.length ? `<div class="nw-sec">${g === 'today' ? '接下来' : '当天日程'}</div>${cal.map(calItem).join('')}${
-        calAll.length > NW_CAL_FOLD ? `<div class="nw-more">${calMore.has(g) ? '收起 ▴' : `更多日程（${calAll.length - NW_CAL_FOLD}）▾`}</div>` : ''}
+        calAll.length > NW_CAL_FOLD ? `<div class="nw-more">${calMore.has(k) ? '收起 ▴' : `更多日程（${calAll.length - NW_CAL_FOLD}）▾`}</div>` : ''}
         <div class="nw-sec">新闻</div>` : ''}${
       r.note ? `<div class="nw-note">${esc(r.note)}</div>` : ''}${
       list.length ? list.map((n, k) => newsItem(n, k, g)).join('') : `<div class="empty">${g === 'today' ? '今天还没有相关新闻' : '这段时间没有记录'}</div>`}`;
     box.scrollTop = keep;
     const more = $('.nw-more', box);
-    if (more) more.onclick = () => { calMore.has(g) ? calMore.delete(g) : calMore.add(g); renderFace(g); };
+    if (more) more.onclick = () => { calMore.has(k) ? calMore.delete(k) : calMore.add(k); renderFace(g, t); };
     box.querySelectorAll('li.nw-cal').forEach(li => li.onclick = e => {
       const c = cal[+li.dataset.c], id = 'cal' + c.t + c.title;
       if (!c.sum || e.target.closest('.go')) return desk.openUrl(c.url);
       open.has(id) ? open.delete(id) : open.add(id);
-      renderFace(g);
+      renderFace(g, t);
     });
     box.querySelectorAll('li.nw-it').forEach(li => li.onclick = e => {
       const n = list[+li.dataset.k];
       // 有摘要：点一下展开，再点「原文」才打开网页；没摘要的直接打开
       if (!n.sum || e.target.closest('.go')) return desk.openUrl(n.url);
       open.has(n.url) ? open.delete(n.url) : open.add(n.url);
-      renderFace(g);
+      renderFace(g, t);
     });
   };
   // 头部和选中的时间段 / 话题；anim = false 时直接摆到位不转
   const show = (anim = true) => {
     const r = cache[key(range())];
     $('.time', main).textContent = r && r.updated ? nwHm(r.updated) + ' 更新' : '';
+    // 每个时间段里的话题棱柱都对到当前话题，只有正在看的那个转给你看，其它的悄悄摆好
+    NW_RANGES.forEach(([g]) => spinIn[g].turn(NW_TOPICS.findIndex(x => x[0] === topic()), anim && g === range()));
     main.querySelectorAll('.nw-range i').forEach(i => i.classList.toggle('on', i.dataset.r === range()));
     main.querySelectorAll('.nw-topic i').forEach(i => i.classList.toggle('on', i.dataset.t === topic()));
     spin.turn(NW_RANGES.findIndex(x => x[0] === range()), anim);
   };
-  const render = () => { body.dataset.theme = theme(); NW_RANGES.forEach(([g]) => renderFace(g)); show(false); };
+  const render = () => { body.dataset.theme = theme(); NW_RANGES.forEach(([g]) => NW_TOPICS.forEach(([t]) => renderFace(g, t))); show(false); };
 
   main.querySelectorAll('.nw-range i').forEach(i => i.onclick = () => {
     if (i.dataset.r === range()) return;
     config.tabs = { ...(config.tabs || {}), newsRange: i.dataset.r }; saveSoon(['tabs']);
     show(); load();
   });
-  // 换话题：每一面都按新话题重画（没拉过的先显示「加载中」），当前面去拉
+  // 换话题：内层棱柱转过去，当前时间段的话题去拉
   main.querySelectorAll('.nw-topic i').forEach(i => i.onclick = () => {
     if (i.dataset.t === topic()) return;
     config.tabs = { ...(config.tabs || {}), newsTopic: i.dataset.t }; saveSoon(['tabs']);
-    faces.forEach(f => { $('.list', f).scrollTop = 0; });
-    render(); load();
+    show(); load();
   });
 
-  const load = async () => {
-    const g = range(), k = key(g);
-    clearTimeout(retry);
+  // 拉某个「话题 × 时间段」；当前看的那个失败了要自动重试，顺带预取的失败了就算了
+  const loadOne = async (t, g) => {
+    const k = key(g, t);
     try {
-      const r = await desk.news(topic(), g);
-      if (!alive) return;
+      const r = await desk.news(t, g);
+      if (!alive) return null;
       cache[k] = r;
-      if (k === key(g)) renderFace(g);
+      renderFace(g, t);
       if (k === key(range())) $('.time', main).textContent = r.updated ? nwHm(r.updated) + ' 更新' : '';
-      // 后台还在补拉（第一次运行要往回翻一个月），过一会儿再要一次
-      if (r.busy) retry = setTimeout(load, 15000);
+      return r;
     } catch {
-      if (!alive) return;
-      if (!cache[k]) { cache[k] = { list: [], note: '获取失败，稍后自动重试' }; if (k === key(g)) renderFace(g); }
-      retry = setTimeout(load, 60000);
+      if (alive && !cache[k]) { cache[k] = { list: [], note: '获取失败，稍后自动重试' }; renderFace(g, t); }
+      return null;
     }
+  };
+  const load = async () => {
+    const g = range(), t = topic();
+    clearTimeout(retry);
+    const r = await loadOne(t, g);
+    if (!alive) return;
+    // 后台还在补拉（第一次运行要往回翻一个月）或这次失败了，过一会儿再来
+    if (!r) retry = setTimeout(load, 60000);
+    else if (r.busy) retry = setTimeout(load, 15000);
+    // 当前时间段的其它话题顺手预取（都是主进程内存里现算的，很快），转过去时已经有内容了
+    NW_TOPICS.forEach(([x]) => { if (x !== t) loadOne(x, g); });
   };
 
   renderCfg();
