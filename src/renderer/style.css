@@ -970,15 +970,18 @@ body.tg-dragging,body.tg-dragging *{cursor:grabbing!important;user-select:none!i
 .tg-body.solo{display:flex;flex-direction:column;overflow:hidden}
 .tg-body.solo>.tg-row.open{flex:1 1 auto;min-height:0;background:none}
 .tg-body.solo>.tg-row.open::before{opacity:0}
-.tg-body.solo .tg-row.open .tg-main.editing{align-self:stretch;min-height:0;overflow-y:auto;background:none;box-shadow:none;padding:0 4px 0 0;margin:0;border-radius:0;line-height:1.7}
+.tg-card.solo .tg-main.editing{background:none;box-shadow:none;padding:0 4px 0 0;margin:0;border-radius:0}   /* 不加底色和框，就是原来那一行的字 */
+.tg-body.solo .tg-row.open .tg-main.editing{align-self:stretch;min-height:0;overflow-y:auto;line-height:1.7}
 .tg-body.solo .tg-main::-webkit-scrollbar{width:5px}
 .tg-body.solo .tg-main::-webkit-scrollbar-thumb{background:rgba(90,62,30,.3);border-radius:3px}
 .tg-body.solo .tg-img{max-width:260px;max-height:180px}
 .tg-body.solo .tg-img.big{max-width:100%;max-height:none}
-/* 返回键：跟股票详情页一样在左上角，平时不占位 */
-.tg-back{display:none;font-size:24px;line-height:1;padding:0 6px 3px 0;cursor:pointer;color:var(--mute)}
-.tg-back:hover{color:var(--ink)}
-.tg-card.solo .tg-back{display:inline-block}
+/* 返回：展开时标题左边一个显眼的「‹ 返回」按钮，平时不占位 */
+.tg-back{display:none;align-items:center;gap:2px;padding:3px 11px 3px 8px;border-radius:7px;cursor:pointer;font-size:14.5px;font-weight:700;letter-spacing:.1em;
+  color:#fff8ea;background:#8a5a2b;box-shadow:0 2px 0 #5e3b19,0 3px 6px rgba(0,0,0,.25);transition:background .15s,transform .1s}
+.tg-back:hover{background:#a06a34}
+.tg-back:active{transform:translateY(1px);box-shadow:0 1px 0 #5e3b19}
+.tg-card.solo .tg-back{display:inline-flex}
 /* 已完成标题：接住撕下来的纸条时跳一下 */
 .tg-sec.bump{animation:tgBump .36s cubic-bezier(.2,1.4,.4,1)}
 @keyframes tgBump{0%{transform:scale(1)}40%{transform:scale(1.08)}100%{transform:scale(1)}}

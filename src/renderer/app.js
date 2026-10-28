@@ -2678,7 +2678,7 @@ function mountTags(body) {
   body.innerHTML = `<div class="tg-wrap">
     <svg class="tg-string" viewBox="0 0 120 90" preserveAspectRatio="none"><path d="M112 66 C 92 62, 70 70, 52 52 S 22 10, 2 4"/><path class="tw" d="M112 66 C 92 62, 70 70, 52 52 S 22 10, 2 4"/></svg>
     <div class="tg-card"><i class="tg-hole"></i>
-      <div class="sk-head"><span class="back tg-back" title="返回（Esc）">‹</span><span class="title">标签</span><span class="time tg-n"></span></div>
+      <div class="sk-head"><span class="tg-back" title="返回（Esc 放弃修改）">‹ 返回</span><span class="title">标签</span><span class="time tg-n"></span></div>
       <div class="tg-add"><div class="tg-input empty" contenteditable="true" spellcheck="false" data-ph="写一条，回车添加 · 可粘贴截图"></div></div>
       <div class="tg-body"></div>
     </div></div>`;
@@ -3030,9 +3030,9 @@ function mountTags(body) {
 
   /* ---------- 点开一条：就从这一条原地拉开，整个模块跟着展开看全文 / 编辑 ----------
    * 不另盖新的一层：就是列表里这一行自己变大，别的东西收起让位（跟股票 / 经济数据详情页同一套模块拉伸）：
-   *   ① 这一条的字展开，它下面的标签收起淡掉，这一条顺势往下长满列表
-   *   ② 模块拉高到 440（放不下就往上挪，最多屏高），上面的标签和输入框收起，这一条顶到标题下面
-   *   ③ 模块往空间大的一侧加宽到 高 × 1.6（最多屏宽 60%）
+   *   ① 先推到上面：上面的标签和输入框收起，这一条（还是 3 行）滑到标题正下方
+   *   ② 再往下推开：字展开、下面的标签收起淡掉，这一条往下长满；模块同时拉高到 440（放不下就往上挪，最多屏高）
+   *   ③ 最后横向拉开：模块往空间大的一侧加宽到 高 × 1.6（最多屏宽 60%）
    * 每步 SH_STEP。只改元素样式，不动保存的布局；收起倒着来。进编辑态直接存了还原 */
   const SH_STEP = 320, modEl = body.parentNode;
   let solo = null;
@@ -3053,23 +3053,19 @@ function mountTags(body) {
     const later = (fn, ms) => timers.push(setTimeout(fn, ms));
     const resizing = on => modEl.classList.toggle('sk-resize', on);
 
-    // ① 字展开、下面的收起，这一条长满列表
-    const h0 = main.offsetHeight;
-    main.classList.remove('clip');
-    const h1 = main.scrollHeight;
-    animMax(main, h0, h1);
-    later(() => Object.assign(main.style, { maxHeight: '', overflow: '', transition: '' }), SH_STEP);
-    below.forEach(collapse);
-    list.classList.add('solo');
-    card.classList.add('solo');   // 标题左边露出返回键
-    row.classList.add('open');
+    card.classList.add('solo');   // 标题左边露出「返回」
     main.classList.add('editing');
     main.contentEditable = 'true';
     main.focus();
     const sel = getSelection(), rg = document.createRange();
     rg.selectNodeContents(main); rg.collapse(false); sel.removeAllRanges(); sel.addRange(rg);
 
-    // ② 拉高 ③ 加宽
+    // ① 推到上面。列表滚动过的话：滚动归零，差的那段挂到第一个元素的负 margin 上一起收掉，这一条不会先跳一下
+    const sy = list.scrollTop;
+    if (sy && above.length) { list.scrollTop = 0; above[0].style.marginTop = -sy + 'px'; }
+    above.forEach(collapse); collapse(addWrap);
+
+    // ② 往下推开 ③ 横向拉开
     const W = innerWidth, H = innerHeight;
     const x = p.x / 100 * W, y = p.y / 100 * H, w = p.w / 100 * W, h = p.h / 100 * H;
     const nh = Math.max(Math.min(Math.max(h, 440), H - 16), h), nw = Math.max(Math.min(Math.max(w, nh * 1.6), W * 0.6), w);
@@ -3077,7 +3073,13 @@ function mountTags(body) {
     modEl.style.zIndex = 20;
     let t = SH_STEP;
     later(() => {
-      above.forEach(collapse); collapse(addWrap);
+      const h0 = main.offsetHeight;
+      main.classList.remove('clip');
+      animMax(main, h0, main.scrollHeight);
+      later(() => Object.assign(main.style, { maxHeight: '', overflow: '', transition: '' }), SH_STEP);
+      below.forEach(collapse);
+      list.classList.add('solo');
+      row.classList.add('open');
       if (tall) { resizing(true); Object.assign(modEl.style, { top: clamp(y, 8, H - nh - 8) / H * 100 + '%', height: nh / H * 100 + '%' }); }
     }, t);
     t += SH_STEP;
@@ -3113,17 +3115,19 @@ function mountTags(body) {
       let t = 0;
       if (wide) { resizing(true); Object.assign(st, { left: p.x + '%', width: p.w + '%' }); t += SH_STEP; }
       later(() => {
+        // 缩矮，这一条缩回 3 行，下面的放回来
         resizing(true); Object.assign(st, { top: p.y + '%', height: p.h + '%' });
-        above.forEach(uncollapse); uncollapse(addWrap);
-      }, t);
-      t += SH_STEP;
-      later(() => {
-        // 这一条缩回 3 行，下面的放回来
         const a = main.offsetHeight;
-        row.classList.remove('open'); main.classList.remove('editing');
+        list.classList.remove('solo'); row.classList.remove('open'); main.classList.remove('editing');
         main.classList.add('clip'); const b = main.offsetHeight; main.classList.remove('clip');
         animMax(main, a, b);
         below.forEach(uncollapse);
+      }, t);
+      t += SH_STEP;
+      later(() => {
+        // 上面的和输入框放回来，这一条落回原位
+        if (above.length) above[0].style.marginTop = '';
+        above.forEach(uncollapse); uncollapse(addWrap);
       }, t);
       t += SH_STEP;
       later(done, t);
