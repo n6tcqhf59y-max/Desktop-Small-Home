@@ -1080,7 +1080,7 @@ ${a.icon} ${a.title}`).join('');
 /* ===================== 股票：A股 / 港股 / 美股 / 虚拟币 =====================
  * 跟天气模块一样是个立方体：正面 = 列表（不分市场）；点某一只 → 向左转到右侧面的详情（K 线）；
  * 点「＋」→ 向右转到左侧面的搜索页：点某一行只是打开详情看看（不加），点行尾的 ＋ 才加进自选（加到搜索框下面选中的分组）。
- * 自选存在 config.stockWatch = [{ m: 'cn'|'hk'|'us'|'crypto', c: 代码, n: 名字, g?: 分组（没有 = 默认） }]，
+ * 自选存在 config.stockWatch = [{ m: 'cn'|'hk'|'us'|'crypto', c: 代码, n: 名字, g?: [所在分组…]（没有 = 只在默认；一只可以同时在多个分组） }]，
  * 分组存 config.stockGroups = ['默认', ...]，当前看的分组 config.skGroup（'全部' 或某个分组）。
  * 模拟买入 config.skSim = { 代码: [{ id, t: 买入时间戳, p: 买入价, q?: 数量 }] }，详情页 K 线上画成价位线。绿涨红跌 */
 const SK_MKT = { cn: 'A股', hk: '港股', us: '美股', crypto: '币' };
@@ -1115,7 +1115,15 @@ const skGroups = () => {
   if (!Array.isArray(g) || g[0] !== SK_DEF_G) config.stockGroups = [SK_DEF_G, ...(Array.isArray(g) ? g.filter(x => x !== SK_DEF_G) : [])];
   return config.stockGroups;
 };
-const skGrp = it => it.g && skGroups().includes(it.g) ? it.g : SK_DEF_G;
+// 所在分组（老数据 g 是单个字符串，也认）；全被删光了就算回默认
+const skGrps = it => {
+  const all = skGroups(), l = (Array.isArray(it.g) ? it.g : it.g ? [it.g] : [SK_DEF_G]).filter(x => all.includes(x));
+  return l.length ? l : [SK_DEF_G];
+};
+const skSetGrps = (it, l) => {
+  l = skGroups().filter(x => l.includes(x));   // 按分组顺序排、去重
+  if (!l.length || (l.length === 1 && l[0] === SK_DEF_G)) delete it.g; else it.g = l;
+};
 const skSims = c => (config.skSim || {})[c] || [];
 // 模拟持仓汇总：成本按数量加权（有一笔没填数量就都按 1 份算，也不算盈亏金额）
 function skSimSum(c, price) {
@@ -1245,7 +1253,7 @@ function mountStocks(body) {
     fMain.innerHTML = `
       <div class="sk-head"><span class="time">${esc(lastTime)}</span><span class="add" title="添加股票 / 币">＋</span></div>
       <div class="sk-groups">${[SK_ALL, ...skGroups()].map(n => `<i data-g="${esc(n)}"${n === g ? ' class="on"' : ''}${n !== SK_ALL && n !== SK_DEF_G ? ' title="双击改名"' : ''}>${esc(n)}${
-        n !== SK_ALL && n !== SK_DEF_G ? '<b class="x" title="删除分组（里面的股票移到「默认」）">✕</b>' : ''}</i>`).join('')}<i class="new" title="新建分组">＋</i></div>
+        n !== SK_ALL && n !== SK_DEF_G ? '<b class="x" title="删除分组（股票不删，没有别的分组的回到「默认」）">✕</b>' : ''}</i>`).join('')}<i class="new" title="新建分组">＋</i></div>
       <div class="sk-list"></div>`;
     renderList();
     $('.sk-list', fMain).scrollTop = keep;
@@ -1258,18 +1266,37 @@ function mountStocks(body) {
       // 切分组只换列表、标签原地改高亮，不整块重绘（否则双击的第一下就把标签换掉了，双击改名触发不了）
       t.onclick = e => {
         if (e.target.closest('.x')) return delGroup(n);
-        if (config.skGroup === n) return;
+        if (curG() === n) return;
+        const order = [SK_ALL, ...skGroups()], dir = order.indexOf(n) > order.indexOf(curG()) ? 1 : -1;
         config.skGroup = n; saveSoon(['skGroup']);
         tabs.querySelectorAll('i[data-g]').forEach(x => x.classList.toggle('on', x === t));
-        $('.sk-list', fMain).scrollTop = 0;
-        renderList();
+        t.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        spinList(dir);
       };
       if (n !== SK_ALL && n !== SK_DEF_G) t.ondblclick = () => editTab(t, n);
     });
     $('.new', tabs).onclick = e => editTab(e.currentTarget, '');
   };
+  /* 切分组的转场：列表像立方体一样绕竖轴转走，换成新分组再从另一侧转进来。dir = 1 往右边的分组切（向左转），-1 反之。
+   * 连点时上一次的动画直接作废，内容只换最后一次的 */
+  let spinSeq = 0;
+  const spinList = dir => {
+    const box = $('.sk-list', fMain), my = ++spinSeq;
+    box.getAnimations().forEach(a => a.cancel());
+    const P = 'perspective(900px) ';
+    const out = box.animate([{ transform: P + 'rotateY(0deg)', opacity: 1 }, { transform: P + `rotateY(${-dir * 75}deg)`, opacity: 0 }],
+      { duration: 170, easing: 'cubic-bezier(.5,0,.9,.5)', fill: 'forwards' });
+    out.onfinish = () => {
+      if (my !== spinSeq || !alive) return;
+      box.scrollTop = 0;
+      renderList();
+      out.cancel();
+      box.animate([{ transform: P + `rotateY(${dir * 75}deg)`, opacity: 0 }, { transform: P + 'rotateY(0deg)', opacity: 1 }],
+        { duration: 260, easing: 'cubic-bezier(.2,.7,.3,1)' });
+    };
+  };
   const renderList = () => {
-    const g = curG(), list = g === SK_ALL ? config.stockWatch : config.stockWatch.filter(it => skGrp(it) === g);
+    const g = curG(), list = g === SK_ALL ? config.stockWatch : config.stockWatch.filter(it => skGrps(it).includes(g));
     const box = $('.sk-list', fMain);
     box.innerHTML = list.length ? list.map(it => {
         const q = quotes.get(it.c), sum = skSimSum(it.c, q && q.price);
@@ -1278,14 +1305,17 @@ function mountStocks(body) {
             sum ? `<span class="sim ${sum.pct == null ? 'flat' : skCls(sum.pct)}" title="模拟持仓成本 ${skPrice(it.m, sum.cost)}">模拟 ${sum.pct == null ? '' : skPct(sum.pct)}</span>` : ''}</small></div>
           <div class="p">${q ? skPrice(it.m, q.price) : '--'}${q && q.ext ? `<small class="ext" title="${esc(q.ext.time)}">${q.ext.label} <span class="${skCls(q.ext.pct)}">${skPrice(it.m, q.ext.price)} ${skPct(q.ext.pct)}</span></small>` : ''}</div>
           <div class="chg ${q ? skCls(q.pct) : 'flat'}">${q ? skPct(q.pct) : '--'}</div>
-          <div class="del" title="移除">✕</div></div>`;
+          <div class="del" title="${g === SK_ALL ? '从自选移除' : '移出「' + esc(g) + '」（不在别的分组里就从自选移除）'}">✕</div></div>`;
       }).join('') : `<div class="empty">${g === SK_ALL ? '还没有添加，点右上角 ＋ 添加' : '这个分组还没有股票：点右上角 ＋ 添加时选这个分组，或在股票详情里改分组'}</div>`;
     box.querySelectorAll('.sk-row').forEach(r => r.onclick = e => {
       const it = config.stockWatch.find(x => x.c === r.dataset.c);
       if (!it) return;
       if (e.target.closest('.del')) {
-        config.stockWatch = config.stockWatch.filter(x => x !== it); saveSoon(['stockWatch']);
-        quotes.delete(it.c); renderList(); return;
+        // 在某个分组里点 ✕ 只移出这个分组；在「全部」里，或它只剩这一个分组，就从自选移除
+        const g = curG(), rest = skGrps(it).filter(x => x !== g);
+        if (g !== SK_ALL && rest.length) skSetGrps(it, rest);
+        else { config.stockWatch = config.stockWatch.filter(x => x !== it); quotes.delete(it.c); }
+        saveSoon(['stockWatch']); renderList(); return;
       }
       openDetail(it, 'main');
     });
@@ -1307,7 +1337,7 @@ function mountStocks(body) {
         if (!old) config.stockGroups = [...gs, n];
         else {
           config.stockGroups = gs.map(x => x === old ? n : x);
-          config.stockWatch.forEach(it => { if (it.g === old) it.g = n; });
+          config.stockWatch.forEach(it => { if (it.g) it.g = (Array.isArray(it.g) ? it.g : [it.g]).map(x => x === old ? n : x); });
         }
         if (!old || config.skGroup === old) config.skGroup = n;
         saveSoon(['stockGroups', 'stockWatch', 'skGroup']);
@@ -1319,19 +1349,25 @@ function mountStocks(body) {
     inp.onclick = e => e.stopPropagation();
     inp.ondblclick = e => e.stopPropagation();
   };
-  // 删分组：里面的股票回到「默认」，不会删股票
+  // 删分组：只是把股票移出这个分组，不会删股票；它没有别的分组了就回到「默认」
   const delGroup = n => {
+    config.stockWatch.forEach(it => skSetGrps(it, skGrps(it).filter(x => x !== n)));
     config.stockGroups = skGroups().filter(x => x !== n);
-    config.stockWatch.forEach(it => { if (it.g === n) delete it.g; });
     if (config.skGroup === n) config.skGroup = SK_ALL;
     saveSoon(['stockGroups', 'stockWatch', 'skGroup']);
     renderMain();
   };
 
   const watchOf = it => config.stockWatch.find(x => x.c === it.c);
+  // 加到分组 g：还没自选就新加一条；已经自选了（比如在默认里）就把 g 加进它的分组
   const addWatch = (q, g) => {
-    if (watchOf(q)) return;
-    config.stockWatch = [...config.stockWatch, { m: q.m, c: q.c, n: q.name || q.n || '', ...(g && g !== SK_DEF_G ? { g } : {}) }];
+    g = g || SK_DEF_G;
+    const w = watchOf(q);
+    if (w) {
+      if (!skGrps(w).includes(g)) { skSetGrps(w, [...skGrps(w), g]); saveSoon(['stockWatch']); }
+      return;
+    }
+    config.stockWatch = [...config.stockWatch, { m: q.m, c: q.c, n: q.name || q.n || '', ...(g !== SK_DEF_G ? { g: [g] } : {}) }];
     saveSoon(['stockWatch']);
     if (q.price != null) quotes.set(q.c, q);
     loadQuotes();
@@ -1431,18 +1467,34 @@ function mountStocks(body) {
     });
     if (chart) chart.setMarks(list);
   };
+  /* 已自选：按钮写着所在分组，点开一个勾选列表，可以同时勾多个分组（至少留一个）；
+   * 还没自选：分组下拉 + 「加自选」 */
   const renderGrp = () => {
     const w = watchOf(cur), box = $('.grp', fDet);
-    const opts = sel => skGroups().map(n => `<option${n === sel ? ' selected' : ''}>${esc(n)}</option>`).join('');
-    box.innerHTML = w ? `<select class="sk-gsel" title="所在分组">${opts(skGrp(w))}</select>`
-      : `<select class="sk-gsel" title="加到哪个分组">${opts(SK_DEF_G)}</select><span class="sk-btn pri add-w">＋ 加自选</span>`;
-    const sel = $('select', box);
-    if (w) sel.onchange = () => {
-      if (sel.value === SK_DEF_G) delete w.g; else w.g = sel.value;
-      saveSoon(['stockWatch']);
-    };
-    else $('.add-w', box).onclick = () => { addWatch(cur, sel.value); cur = watchOf(cur) || cur; renderGrp(); };
+    if (!w) {
+      box.innerHTML = `<select class="sk-gsel" title="加到哪个分组">${skGroups().map(n => `<option>${esc(n)}</option>`).join('')}</select><span class="sk-btn pri add-w">＋ 加自选</span>`;
+      const sel = $('select', box);
+      $('.add-w', box).onclick = () => { addWatch(cur, sel.value); cur = watchOf(cur) || cur; renderGrp(); };
+      return;
+    }
+    const gs = skGrps(w);
+    box.innerHTML = `<span class="sk-btn sk-gbtn" title="所在分组（可以同时在多个分组）">${esc(gs.join('、'))} ▾</span>
+      <div class="sk-gpop" hidden>${skGroups().map(n => `<i data-g="${esc(n)}"${gs.includes(n) ? ' class="on"' : ''}><b>✓</b>${esc(n)}</i>`).join('')}</div>`;
+    const pop = $('.sk-gpop', box);
+    $('.sk-gbtn', box).onclick = e => { e.stopPropagation(); pop.hidden = !pop.hidden; };
+    $('.sk-gbtn', box).onpointerdown = pop.onpointerdown = e => e.stopPropagation();   // 不让全局的「点别处收起」先把它关了
+    pop.querySelectorAll('i').forEach(i => i.onclick = () => {
+      const n = i.dataset.g, cur2 = skGrps(w);
+      const next = cur2.includes(n) ? cur2.filter(x => x !== n) : [...cur2, n];
+      if (!next.length) return;   // 至少留一个分组；要彻底移除去列表点 ✕
+      skSetGrps(w, next); saveSoon(['stockWatch']);
+      i.classList.toggle('on', next.includes(n));
+      $('.sk-gbtn', box).textContent = skGrps(w).join('、') + ' ▾';
+    });
   };
+  // 点别处收起分组弹层
+  const closeGpop = () => { const p = $('.sk-gpop', fDet); if (p) p.hidden = true; };
+  addEventListener('pointerdown', closeGpop);
   const bindSimForm = () => {
     const form = $('.sk-simform', fDet), add = $('.sim-add', fDet), pick = $('.f-pick', fDet);
     const fT = $('.f-t', form), fP = $('.f-p', form), fQ = $('.f-q', form);
@@ -1537,26 +1589,28 @@ function mountStocks(body) {
     const inp = $('input', fSearch), res = $('.sk-results', fSearch), to = $('.sk-to', fSearch);
     const renderTo = () => {
       to.innerHTML = '<span>加到</span>' + skGroups().map(n => `<i data-g="${esc(n)}"${n === addG ? ' class="on"' : ''}>${esc(n)}</i>`).join('');
-      to.querySelectorAll('i').forEach(i => i.onclick = () => { addG = i.dataset.g; renderTo(); });
+      to.querySelectorAll('i').forEach(i => i.onclick = () => { addG = i.dataset.g; renderTo(); if (res.querySelector('.sk-res')) show(found, foundTitle); });
     };
     renderTo();
     to.onwheel = e => { if (!e.deltaY) return; e.preventDefault(); to.scrollLeft += e.deltaY; };
     let found = [], foundTitle = '';
-    const has = it => config.stockWatch.some(x => x.c === it.c);
+    // ✓ = 已经在「加到」选中的那个分组里；在自选但不在这个分组的照样显示 ＋，点了就加进这个分组
+    const has = it => { const w = watchOf(it); return !!w && skGrps(w).includes(addG); };
+    const tip = it => { const w = watchOf(it); return has(it) ? `已在「${addG}」` : w ? `已在「${skGrps(w).join('、')}」，点击再加到「${addG}」` : `加到「${addG}」`; };
     const show = (list, title) => {
       found = list; foundTitle = title;
       res.innerHTML = (title ? `<div class="hint">${title}</div>` : '') + list.map((q, k) => `
         <div class="sk-res ${has(q) ? 'added' : ''}" data-k="${k}">
           <div class="nm"><b>${esc(q.name || q.n || skCode(q))}</b><small><i class="mk mk-${q.m}">${SK_MKT[q.m]}</i>${esc(skCode(q))}</small></div>
           ${q.price != null ? `<div class="p">${skPrice(q.m, q.price)}</div><div class="chg ${skCls(q.pct)}">${skPct(q.pct)}</div>` : '<div></div><div></div>'}
-          <div class="st" title="${has(q) ? '已在自选' : '加进自选'}">${has(q) ? '✓' : '＋'}</div></div>`).join('');
+          <div class="st" title="${esc(tip(q))}">${has(q) ? '✓' : '＋'}</div></div>`).join('');
       res.querySelectorAll('.sk-res').forEach(r => r.onclick = e => {
         const q = found[+r.dataset.k];
         if (!e.target.closest('.st')) return openDetail(q, 'search');
         if (has(q)) return;
         addWatch(q, addG);
         r.classList.add('added', 'fresh');
-        const st = $('.st', r); st.textContent = '✓'; st.title = '已加到「' + addG + '」';
+        const st = $('.st', r); st.textContent = '✓'; st.title = tip(q);
       });
     };
     refreshSearch = () => { renderTo(); if (res.querySelector('.sk-res')) show(found, foundTitle); };
@@ -1600,7 +1654,7 @@ function mountStocks(body) {
     loadQuotes();
     if (view === 'detail' && cur && (['min', '1m', '30m', '1h'].includes(tf) || tick % 4 === 0)) loadKline(true);
   }, 15 * 1000);
-  return () => { alive = false; clearInterval(timer); clearTimeout(wideTimer); clearTimeout(fullTimer); ro.disconnect(); editMo.disconnect(); removeEventListener('keydown', onKey); if (chart) chart.destroy(); };
+  return () => { alive = false; clearInterval(timer); clearTimeout(wideTimer); clearTimeout(fullTimer); ro.disconnect(); editMo.disconnect(); removeEventListener('keydown', onKey); removeEventListener('pointerdown', closeGpop); if (chart) chart.destroy(); };
 }
 
 /* ===================== 经济指标 =====================
