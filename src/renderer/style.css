@@ -967,43 +967,27 @@ body.tg-dragging,body.tg-dragging *{cursor:grabbing!important;user-select:none!i
 .tg-strip .tg-cb.on{background:#4f7a3a;border-color:#4f7a3a}
 .tg-strip .tg-main{font-size:15.5px;cursor:default}
 .tg-strip .tg-img{max-width:90px;max-height:54px}
-/* ===== 点开一条：抽出来展开的那张纸（.tg-sheet，卡片里的绝对定位层，位置由 JS 定）=====
-   纸面（底色 + 投影）画在 ::before 上，好用 opacity 淡出「融进吊牌」；::after 是展开时边上的卷轴 */
+/* ===== 点开一条：接管这一条字的透明层（.tg-sheet，位置由 JS 定），不加底色、投影，跟吊牌融在一起 ===== */
 .tg-card>.tg-sheet,[data-theme="tag"] .tg-card>.tg-sheet{position:absolute;z-index:5;display:flex;flex-direction:column;box-sizing:border-box;color:var(--ink)}
-.tg-sheet.anim{transition:top .26s cubic-bezier(.3,.8,.3,1),bottom .26s cubic-bezier(.3,.8,.3,1),transform .14s ease-out,opacity .2s}
-.tg-sheet::before{content:"";position:absolute;inset:0;z-index:-1;border-radius:4px;pointer-events:none;opacity:0;transition:opacity .22s,box-shadow .14s;
-  background:
-    repeating-linear-gradient(112deg,rgba(255,255,255,.05) 0 2px,transparent 2px 6px),
-    repeating-linear-gradient(23deg,rgba(80,50,20,.035) 0 1px,transparent 1px 5px),
-    linear-gradient(180deg,#f0dcb4,#e6c999)}
-.tg-sheet.lift{transform:scale(1.025)}
-.tg-sheet.lift::before{opacity:1;box-shadow:0 10px 24px rgba(0,0,0,.3),0 2px 4px rgba(0,0,0,.2)}
-.tg-sheet.melt::before{opacity:0;box-shadow:none}
-/* 卷轴：一截圆柱的明暗，跟着正在长的那条边走 */
-.tg-sheet::after{content:"";position:absolute;pointer-events:none;opacity:0;transition:opacity .12s;border-radius:6px}
-.tg-sheet.roll-y::after{opacity:1;left:-3px;right:-3px;bottom:-7px;height:14px;
-  background:linear-gradient(180deg,#b88c55,#f3e2bf 40%,#d7b07a 70%,#9a7240);box-shadow:0 3px 6px rgba(0,0,0,.3)}
-.tg-sheet.roll-r::after,.tg-sheet.roll-l::after{opacity:1;top:-3px;bottom:-3px;width:14px;
-  background:linear-gradient(90deg,#b88c55,#f3e2bf 40%,#d7b07a 70%,#9a7240);box-shadow:3px 0 6px rgba(0,0,0,.3)}
-.tg-sheet.roll-r::after{right:-7px}
-.tg-sheet.roll-l::after{left:-7px}
 .tg-sheet .tg-main.editing{flex:1 1 auto;min-height:0;overflow-y:auto;background:none;box-shadow:none;padding:0 6px 10px 0;margin:0;border-radius:0;line-height:1.7}
 .tg-sheet .tg-main.clip{overflow:hidden}
 .tg-sheet .tg-main::-webkit-scrollbar{width:5px}
 .tg-sheet .tg-main::-webkit-scrollbar-thumb{background:rgba(90,62,30,.3);border-radius:3px}
 .tg-sheet .tg-img{max-width:260px;max-height:180px}
 .tg-sheet .tg-img.big{max-width:100%;max-height:none}
-/* 纸铺开以后，后面的列表和输入框淡掉，免得纸融进去后透出来 */
-.tg-card .tg-add,.tg-card .tg-body{transition:opacity .2s}
+/* 点开时无关的东西隐去：输入框、整个列表（这一条的字已经由上面那层接管） */
+.tg-card .tg-add,.tg-card .tg-body{transition:opacity .18s}
 .tg-card.solo .tg-add,.tg-card.solo .tg-body{opacity:0;pointer-events:none}
-/* 返回：纸全部展开、融进去之后才在「标签 · N 条」后面淡入，不挤标题的位置 */
-.tg-card .sk-head .time{margin-right:0}
-.tg-back{margin:0 auto 0 12px;display:inline-flex;align-items:center;padding:3px 11px 3px 8px;border-radius:7px;cursor:pointer;font-size:14.5px;font-weight:700;letter-spacing:.1em;
-  color:#fff8ea;background:#8a5a2b;box-shadow:0 2px 0 #5e3b19,0 3px 6px rgba(0,0,0,.25);
-  opacity:0;transform:translateX(-6px);pointer-events:none;transition:opacity .3s,transform .3s,background .15s}
-.tg-back.show{opacity:1;transform:none;pointer-events:auto}
+/* 返回：全部展开后，标题「标签」往右让出位置，「‹ 返回」在左上角淡入 */
+.tg-card .sk-head{position:relative}
+.tg-card .sk-head .title{transition:margin-left .25s cubic-bezier(.3,.8,.3,1)}
+.tg-card.back-on .sk-head .title{margin-left:82px}
+.tg-back{position:absolute;left:0;top:50%;display:inline-flex;align-items:center;padding:3px 11px 3px 8px;border-radius:7px;cursor:pointer;
+  font-size:14.5px;font-weight:700;letter-spacing:.1em;color:#fff8ea;background:#8a5a2b;box-shadow:0 2px 0 #5e3b19,0 3px 6px rgba(0,0,0,.25);
+  opacity:0;transform:translate(-6px,-50%);pointer-events:none;transition:opacity .25s,transform .25s,background .15s}
+.tg-card.back-on .tg-back{opacity:1;transform:translate(0,-50%);pointer-events:auto}
 .tg-back:hover{background:#a06a34}
-.tg-back:active{transform:translateY(1px);box-shadow:0 1px 0 #5e3b19}
+.tg-card.back-on .tg-back:active{transform:translate(0,calc(-50% + 1px));box-shadow:0 1px 0 #5e3b19}
 /* 已完成标题：接住撕下来的纸条时跳一下 */
 .tg-sec.bump{animation:tgBump .36s cubic-bezier(.2,1.4,.4,1)}
 @keyframes tgBump{0%{transform:scale(1)}40%{transform:scale(1.08)}100%{transform:scale(1)}}

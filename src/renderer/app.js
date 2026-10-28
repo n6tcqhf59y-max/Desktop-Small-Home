@@ -2693,7 +2693,7 @@ function mountTags(body) {
   body.innerHTML = `<div class="tg-wrap">
     <svg class="tg-string" viewBox="0 0 120 90" preserveAspectRatio="none"><path d="M112 66 C 92 62, 70 70, 52 52 S 22 10, 2 4"/><path class="tw" d="M112 66 C 92 62, 70 70, 52 52 S 22 10, 2 4"/></svg>
     <div class="tg-card"><i class="tg-hole"></i>
-      <div class="sk-head"><span class="title">标签</span><span class="time tg-n"></span><span class="tg-back" title="返回（Esc 放弃修改）">‹ 返回</span></div>
+      <div class="sk-head"><span class="tg-back" title="返回（Esc 放弃修改）">‹ 返回</span><span class="title">标签</span><span class="time tg-n"></span></div>
       <div class="tg-add"><div class="tg-input empty" contenteditable="true" spellcheck="false" data-ph="写一条，回车添加 · 可粘贴截图"></div></div>
       <div class="tg-body"></div>
     </div></div>`;
@@ -3043,21 +3043,22 @@ function mountTags(body) {
     }
   };
 
-  /* ---------- 点开一条：像一张折着的纸抽出来、展开 ----------
-   * 每条标签当成折在吊牌里的一张完整的纸（.tg-sheet，卡片里的绝对定位层，left/right/top/bottom 都按卡片算，模块变大它跟着变大）：
-   *   ① 浮起：纸从那一行上抬起来（带投影，稍放大），原行藏起
-   *   ② 抽到上面：纸移到标题正下方，压在别的标签上
-   *   ③ 往下拉开：底边带着「卷轴」往下滚到卡片底，字跟着露出来；模块同时拉高到 440（放不下往上挪，最多屏高）
-   *   ④ 横向拉开：纸和模块一起往空间大的一侧加宽到 高 × 1.6（最多屏宽 60%），那一侧边上带卷轴
-   *   ⑤ 融进去：纸的底色和投影淡掉，看起来就是吊牌本身；然后标题旁边「‹ 返回」淡入
-   * 收起倒着来：返回淡出 → 纸浮起 → 收窄 → 卷回 3 行、缩矮 → 落回那一行。
+  /* ---------- 点开一条：无关的先隐去，这一条移到上面再展开 ----------
+   * 全程跟吊牌融在一起，不浮起、不加底色和投影。这一条的字由 .tg-sheet 接管（卡片里透明的绝对定位层，
+   * left/right/top/bottom 按卡片算，模块变大它跟着变大），原行的字藏起，位置完全对齐，看不出换了元素：
+   *   ① 隐去：输入框、别的标签（连这一行的勾选框）淡掉
+   *   ② 上移：这一条的字移到标题正下方
+   *   ③ 往下展开：字展开到全文，铺满到卡片底；模块同时拉高到 440（放不下往上挪，最多屏高）
+   *   ④ 横向展开：模块往空间大的一侧加宽到 高 × 1.6（最多屏宽 60%）
+   *   ⑤ 返回：标题「标签」往右让一点，「‹ 返回」在左上角淡入
+   * 收起倒着来：返回隐去、标题回位 → 收窄 → 缩矮、字缩回 3 行 → 移回那一行 → 别的东西淡回来。
    * 模块大小只改元素样式，不动保存的布局；进编辑态直接存了还原 */
-  const modEl = body.parentNode, T_LIFT = 140, T_MOVE = 200, T_ROLL = 260, T_WIDE = 300, T_MELT = 220;
+  const modEl = body.parentNode, T_FADE = 180, T_MOVE = 220, T_ROLL = 260, T_WIDE = 300;
   let solo = null;
   const openSolo = (it, isDone, row, main) => {
     const p = config.layout && config.layout.tags;
     if (solo || !p || document.body.classList.contains('edit')) return;
-    const card = $('.tg-card', body), head = $('.sk-head', card), back = $('.tg-back', card);
+    const card = $('.tg-card', body), head = $('.sk-head', card);
     const cr = card.getBoundingClientRect(), rr = row.getBoundingClientRect(), mr = main.getBoundingClientRect(), lr = list.getBoundingClientRect();
     const timers = [];
     const later = (fn, ms) => timers.push(setTimeout(fn, ms));
@@ -3078,9 +3079,8 @@ function mountTags(body) {
       padding: `${px(mr.top - rr.top)} ${px(rr.right - mr.right)} 0 ${px(mr.left - rr.left)}`,
     });
     card.appendChild(sh);
-    row.style.visibility = 'hidden';
-    void sh.offsetHeight;
-    sh.classList.add('anim', 'lift');   // ① 浮起
+    main.style.visibility = 'hidden';
+    card.classList.add('solo');   // ① 隐去
     tx.contentEditable = 'true';
     tx.focus();
     const sel = getSelection(), rg = document.createRange();
@@ -3091,37 +3091,29 @@ function mountTags(body) {
     const nh = Math.max(Math.min(Math.max(h, 440), H - 16), h), nw = Math.max(Math.min(Math.max(w, nh * 1.6), W * 0.6), w);
     const tall = nh > h + 20, wide = nw > w + 20, toLeft = x + w / 2 > W / 2;
     const headBot = head.offsetTop + head.offsetHeight + 4, padB = cr.bottom - lr.bottom;
-    modEl.style.zIndex = 20;
-    let t = T_LIFT;
-    later(() => {   // ② 抽到上面（高度不变，整张往上平移）
+    const moveTo = (top, bottom) => {
       sh.style.transition = `top ${T_MOVE}ms cubic-bezier(.3,.8,.3,1),bottom ${T_MOVE}ms cubic-bezier(.3,.8,.3,1)`;
-      Object.assign(sh.style, { top: px(headBot), bottom: px(cr.height - headBot - h0) });
-    }, t);
+      Object.assign(sh.style, { top: px(top), bottom: px(bottom) });
+    };
+    modEl.style.zIndex = 20;
+    let t = T_FADE;
+    later(() => moveTo(headBot, cr.height - headBot - h0), t);   // ② 上移（高度不变）
     t += T_MOVE;
-    later(() => {   // ③ 往下拉开 + 模块拉高
-      sh.style.transition = '';
+    later(() => {   // ③ 往下展开 + 模块拉高
+      sh.style.transition = `bottom ${T_ROLL}ms cubic-bezier(.3,.8,.3,1)`;
       tx.classList.remove('clip');
-      sh.classList.add('roll-y');
-      card.classList.add('solo');   // 后面的列表、输入框淡掉（被纸盖着看不出来，融进去之后才不会透出来）
       sh.style.bottom = px(padB);
       if (tall) { resizing(true); Object.assign(modEl.style, { top: clamp(y, 8, H - nh - 8) / H * 100 + '%', height: nh / H * 100 + '%' }); }
     }, t);
     t += T_ROLL;
     if (wide) {
-      later(() => {   // ④ 横向拉开
-        sh.classList.remove('roll-y'); sh.classList.add(toLeft ? 'roll-l' : 'roll-r');
+      later(() => {   // ④ 横向展开
         const nx = clamp(toLeft ? x + w - nw : x, 8, W - nw - 8);
         resizing(true); Object.assign(modEl.style, { left: nx / W * 100 + '%', width: nw / W * 100 + '%' });
       }, t);
       t += T_WIDE;
     }
-    later(() => {   // ⑤ 融进去，然后露出返回
-      resizing(false);
-      sh.classList.remove('roll-y', 'roll-l', 'roll-r', 'lift');
-      sh.classList.add('melt');
-    }, t);
-    t += T_MELT;
-    later(() => back.classList.add('show'), t);
+    later(() => { resizing(false); sh.style.transition = ''; card.classList.add('back-on'); }, t);   // ⑤ 返回
 
     let closing = false;
     const close = (keep, instant) => {
@@ -3132,7 +3124,7 @@ function mountTags(body) {
       document.removeEventListener('pointerdown', outside, true);
       editMo.disconnect();
       tx.contentEditable = 'false';
-      back.classList.remove('show');
+      card.classList.remove('back-on');
       const parts = keep ? serialize(tx) : null;
       const arr = data()[isDone ? 'done' : 'active'];
       let gone = false;
@@ -3145,41 +3137,36 @@ function mountTags(body) {
       };
       if (instant) { place(modEl, p); end(); if (alive) render(); return; }
       const st = modEl.style;
-      let t = 0;
-      sh.style.transition = '';
-      sh.classList.remove('melt'); sh.classList.add('lift');   // 纸重新浮起来
-      t += T_MELT;
+      let t = 200;   // 等返回隐去、标题回位
       if (wide) {
-        later(() => { sh.classList.add(toLeft ? 'roll-l' : 'roll-r'); resizing(true); Object.assign(st, { left: p.x + '%', width: p.w + '%' }); }, t);
+        later(() => { resizing(true); Object.assign(st, { left: p.x + '%', width: p.w + '%' }); }, t);
         t += T_WIDE;
       }
-      later(() => {   // 卷回 3 行、缩矮（bottom 按还原后的卡片高度算）
-        sh.classList.remove('roll-l', 'roll-r'); sh.classList.add('roll-y');
+      later(() => {   // 缩矮、字缩回 3 行（bottom 按原来的卡片高度算）
         tx.scrollTop = 0;
         resizing(true); Object.assign(st, { top: p.y + '%', height: p.h + '%' });
+        sh.style.transition = `bottom ${T_ROLL}ms cubic-bezier(.3,.8,.3,1)`;
         sh.style.bottom = px(cr.height - headBot - h0);
       }, t);
       t += T_ROLL;
-      later(() => {   // 落回那一行：先把列表按新内容重画好（被纸盖着），再把纸挪到那一行上
+      later(() => {   // 移回那一行：列表先按新内容重画好（这时还隐着），字再移过去
         resizing(false);
-        sh.classList.remove('roll-y');
         tx.classList.add('clip');
         if (alive) render();
-        card.classList.remove('solo');
         const nr = !gone && list.querySelector(`.tg-row[data-fid="${it.id}"]`);
-        if (!nr) { sh.style.opacity = '0'; return; }
+        if (!nr) { sh.style.transition = `opacity ${T_FADE}ms`; sh.style.opacity = '0'; card.classList.remove('solo'); return; }
+        const nm = nr.querySelector('.tg-main');
+        nm.style.visibility = 'hidden';
         const c = card.getBoundingClientRect(), l = list.getBoundingClientRect();
         let r = nr.getBoundingClientRect();
         if (r.top < l.top) list.scrollTop -= l.top - r.top;
         else if (r.bottom > l.bottom) list.scrollTop += Math.min(r.top - l.top, r.bottom - l.bottom);
         r = nr.getBoundingClientRect();
-        nr.style.visibility = 'hidden';
-        sh.style.transition = `top ${T_MOVE}ms cubic-bezier(.3,.8,.3,1),bottom ${T_MOVE}ms cubic-bezier(.3,.8,.3,1),left ${T_MOVE}ms,right ${T_MOVE}ms`;
-        Object.assign(sh.style, { left: px(r.left - c.left), right: px(c.right - r.right), top: px(r.top - c.top), bottom: px(c.bottom - r.bottom) });
-        later(() => { sh.style.transition = ''; sh.classList.remove('lift'); }, T_MOVE);
-        later(() => { nr.style.visibility = ''; }, T_MOVE + T_LIFT);
+        moveTo(r.top - c.top, c.bottom - r.bottom);
+        later(() => { card.classList.remove('solo'); }, T_MOVE);   // 别的东西淡回来
+        later(() => { nm.style.visibility = ''; sh.remove(); }, T_MOVE + T_FADE);
       }, t);
-      t += T_MOVE + T_LIFT;
+      t += T_MOVE + T_FADE;
       later(end, t);
     };
     const onKey = e => {
@@ -3189,7 +3176,7 @@ function mountTags(body) {
       e.stopPropagation();
     };
     const paste = e => onPaste(tx, e);
-    // 点到纸外面 = 存了收起（切到别的窗口不收，回来接着写）
+    // 点到字外面 = 存了收起（切到别的窗口不收，回来接着写）
     const outside = e => { if (!sh.contains(e.target)) close(true); };
     const editMo = new MutationObserver(() => { if (document.body.classList.contains('edit')) close(true, true); });
     editMo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
