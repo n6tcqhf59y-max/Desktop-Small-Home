@@ -5,8 +5,7 @@
  *   ch.destroy()
  * line=true（分时）画成折线 + 渐变面积，横轴按整个交易日（session 根）铺开，不能缩放平移。
  *   ch.setBig(on)   // 全屏模式：字号、线宽、标签整体放大，配色更亮，K 线下面多一个 MACD 副图
- *   ch.setMarks([{ t, p }])   // 模拟买入线：p 价位一条橙色虚线（从买入那根画到右边）+ 买入那根下面一个 B 标记；换股票 / 周期不清，要显式重设
- *   ch.pick(fn | null)        // 点选模式：在图上单击（不是拖动）一次 → fn({ t: 那根的时间, p: 光标处价格 })，然后自动退出 */
+ *   ch.setMarks([{ p }])   // 模拟买入线：p 价位一条横贯整个图的橙色虚线 + 右侧价格标签；换股票 / 周期不清，要显式重设 */
 /* exported createStockChart */
 function createStockChart(root, onMore) {
   const C = {
@@ -36,7 +35,7 @@ function createStockChart(root, onMore) {
   let hover = -1, mouse = null, W = 0, H = 0, L = {};
   let more = false, loadingMore = false, gen = 0;   // more：前面还有历史可取；gen：换了股票 / 周期就 +1，旧的加载结果作废
   const RIGHT_PAD = 4;            // 最新一根右边留几根的空
-  let marks = [], pickFn = null;
+  let marks = [];
 
   const sma = (arr, n, f) => arr.map((_, i) => {
     if (i < n - 1) return null;
@@ -106,20 +105,6 @@ function createStockChart(root, onMore) {
       layout(); redraw();
     }).catch(() => { if (my === gen) more = false; })
       .finally(() => { if (my === gen) loadingMore = false; });
-  };
-  /* 买入时间落在哪一根：币安的 t 是开盘时间（取 t ≤ 买入 的最后一根）；腾讯的 t 是收盘时间 / 日期（取 t ≥ 买入 的第一根），
-   * 腾讯日线以上的 t 是当天 0 点，买入时间先归到当天 0 点再比。不在已加载范围里返回 -1 */
-  const markIdx = t => {
-    if (!bars.length) return -1;
-    if (!meta.barEnd) {
-      if (t < bars[0].t) return -1;
-      let i = bars.length - 1; while (i > 0 && bars[i].t > t) i--;
-      return i;
-    }
-    if (!intraday()) { const d = new Date(t); t = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); }
-    if (t < bars[0].t - (line ? 60e3 : 0)) return -1;
-    const i = bars.findIndex(b => b.t >= t);
-    return i < 0 ? bars.length - 1 : i;   // 比最新一根还晚（比如盘中刚买），算在最新一根
   };
   const xOf = i => L.px + L.pw - (end - i + 0.5) * bw;   // K 线中心的 x
   const idxAt = x => Math.round(end - (L.px + L.pw - x) / bw + 0.5);
@@ -283,21 +268,12 @@ function createStockChart(root, onMore) {
         ctx.fillText(t, x + (left ? -19 : 19), y);
       });
     }
-    // 模拟线：买入那根往右一条虚线 + 那根下面一个 B
+    // 模拟买入线：横贯的虚线
     marks.forEach(m => {
-      const i = markIdx(m.t), y = Math.round(yP(m.p)) + 0.5;
-      const x0 = i >= 0 ? Math.max(0, xOf(i)) : 0;
+      const y = Math.round(yP(m.p)) + 0.5;
       ctx.setLineDash([6, 4]); ctx.strokeStyle = C.sim; ctx.lineWidth = big ? 1.6 : 1.2;
-      ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(L.pw, y); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(L.pw, y); ctx.stroke();
       ctx.setLineDash([]); ctx.lineWidth = 1;
-      if (i < i0 || i > i1) return;
-      const x = xOf(i), b = bars[i], s = big ? 7 : 5;
-      const yb = line ? yP(b.c) : Math.min(L.mainB - s * 2 - 2, yP(b.l) + 4);
-      ctx.fillStyle = C.sim;
-      if (line) { ctx.beginPath(); ctx.arc(x, yb, s * 0.8, 0, Math.PI * 2); ctx.fill(); return; }
-      ctx.beginPath(); ctx.moveTo(x, yb); ctx.lineTo(x - s, yb + s * 1.6); ctx.lineTo(x + s, yb + s * 1.6); ctx.closePath(); ctx.fill();
-      ctx.font = `700 ${big ? 12 : 9}px "Segoe UI",sans-serif`; ctx.textAlign = 'center'; ctx.fillStyle = '#fff';
-      ctx.fillText('B', x, yb + s * 2.6); ctx.font = Z.font;
     });
     ctx.restore();
     marks.forEach(m => {
@@ -391,21 +367,12 @@ function createStockChart(root, onMore) {
   cv.addEventListener('pointerleave', () => { if (!dragging) { mouse = null; hover = -1; redraw(); } });
   cv.addEventListener('pointerdown', e => {
     if (e.button !== 0) return;
-    dragging = { x: e.clientX, y: e.clientY, end };
+    dragging = { x: e.clientX, end };
     cv.setPointerCapture(e.pointerId);
     cv.classList.add('grab');
   });
   const stopDrag = () => { dragging = null; cv.classList.remove('grab'); };
-  cv.addEventListener('pointerup', e => {
-    // 点选模式：没怎么动就算单击，取光标那根的时间和光标处的价格
-    const d = dragging;
-    if (d && pickFn && Math.abs(e.clientX - d.x) < 5 && Math.abs(e.clientY - d.y) < 5 && hover >= 0 && mouse && mouse.y >= L.top && mouse.y <= L.mainB) {
-      end = d.end;
-      const fn = pickFn; pickFn = null; cv.classList.remove('pick');
-      fn({ t: bars[hover].t, p: L.yInv(mouse.y) });
-    }
-    stopDrag();
-  });
+  cv.addEventListener('pointerup', stopDrag);
   cv.addEventListener('pointercancel', stopDrag);
   cv.addEventListener('dblclick', () => { if (!line) { end = bars.length - 1 + RIGHT_PAD; bw = 8; clampView(); redraw(); } });
   // 滚轮缩放，以光标所在的那根为中心
@@ -462,7 +429,6 @@ function createStockChart(root, onMore) {
       redraw();
     },
     setMarks(list) { marks = (list || []).filter(m => Number.isFinite(m.p)); if (bars.length) redraw(); },
-    pick(fn) { pickFn = fn || null; cv.classList.toggle('pick', !!pickFn); },
     destroy() { ro.disconnect(); },
   };
 }

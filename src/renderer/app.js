@@ -1082,7 +1082,7 @@ ${a.icon} ${a.title}`).join('');
  * 点「＋」→ 向右转到左侧面的搜索页：点某一行只是打开详情看看（不加），点行尾的 ＋ 才加进自选（加到搜索框下面选中的分组）。
  * 自选存在 config.stockWatch = [{ m: 'cn'|'hk'|'us'|'crypto', c: 代码, n: 名字, g?: [所在分组…]（没有 = 只在默认；一只可以同时在多个分组） }]，
  * 分组存 config.stockGroups = ['默认', ...]，当前看的分组 config.skGroup（'全部' 或某个分组）。
- * 模拟买入 config.skSim = { 代码: [{ id, t: 买入时间戳, p: 买入价, q?: 数量 }] }，详情页 K 线上画成价位线。绿涨红跌 */
+ * 模拟买入 config.skSim = { 代码: [{ id, p: 买入价 }] }，详情页 K 线上画成一条横贯的虚线。绿涨红跌 */
 const SK_MKT = { cn: 'A股', hk: '港股', us: '美股', crypto: '币' };
 // 详情页的周期：A股有 30 分钟 / 1 小时 K 线，港美股腾讯只给分时和日周月
 const SK_TF = {
@@ -1125,13 +1125,12 @@ const skSetGrps = (it, l) => {
   if (!l.length || (l.length === 1 && l[0] === SK_DEF_G)) delete it.g; else it.g = l;
 };
 const skSims = c => (config.skSim || {})[c] || [];
-// 模拟持仓汇总：成本按数量加权（有一笔没填数量就都按 1 份算，也不算盈亏金额）
+// 模拟买入汇总：几条买入价的平均当成本，算现价相对它的涨跌
 function skSimSum(c, price) {
   const l = skSims(c);
   if (!l.length) return null;
-  const hasQ = l.every(x => x.q > 0), w = x => hasQ ? x.q : 1;
-  const qty = l.reduce((s, x) => s + w(x), 0), cost = l.reduce((s, x) => s + x.p * w(x), 0) / qty;
-  return { cost, qty: hasQ ? qty : 0, pct: price != null ? (price - cost) / cost * 100 : null, pnl: price != null && hasQ ? (price - cost) * qty : null };
+  const cost = l.reduce((s, x) => s + x.p, 0) / l.length;
+  return { cost, pct: price != null ? (price - cost) / cost * 100 : null };
 }
 
 // 旧版「行情」模块的自选（config.watch：币安交易对 + 新浪美股代码 gb_xxx）迁移过来
@@ -1421,12 +1420,9 @@ function mountStocks(body) {
       <div class="sk-ext"></div>
       <div class="sk-stats"></div>
       <div class="sk-sim">
-        <div class="sk-simbar"><div class="chips"></div><span class="sk-btn sim-add" title="记一笔模拟买入，K 线上画出买入价位线">＋ 模拟买入</span><span class="grp"></span></div>
+        <div class="sk-simbar"><div class="chips"></div><span class="sk-btn sim-add" title="填一个买入价，K 线上画一条虚线">＋ 模拟买入</span><span class="grp"></span></div>
         <div class="sk-simform" hidden>
-          <label>时间<input type="datetime-local" class="f-t"></label>
-          <label>价格<input type="number" step="any" min="0" class="f-p"></label>
-          <label>数量<input type="number" step="any" min="0" class="f-q" placeholder="可不填"></label>
-          <span class="sk-btn f-pick" title="在 K 线上点一下，取那根的时间和点到的价格">图上点选</span>
+          <label>买入价<input type="number" step="any" min="0" class="f-p"></label>
           <span class="sk-btn pri f-ok">确定</span><span class="sk-btn f-no">取消</span>
         </div>
       </div>
@@ -1455,23 +1451,18 @@ function mountStocks(body) {
     if (!quotes.has(cur.c)) setTimeout(loadQuotes, 0);   // 等 view 变成 detail 再取，才会带上这只
   };
   const goBack = () => {
-    if (chart) chart.pick(null);
     turn(detailFrom);
     if (detailFrom === 'search') refreshSearch(); else renderMain();
   };
   const markTf = () => fDet.querySelectorAll('.sk-tfs i').forEach(i => i.classList.toggle('on', i.dataset.v === tf));
 
-  /* 模拟买入栏：左边是汇总 + 每一笔（✕ 删），右边是分组下拉（已自选）或 分组 + 「加自选」（还没加）。
+  /* 模拟买入栏：左边每条买入价一个标签（现价相对它的涨跌，✕ 删），右边是分组按钮（已自选）或「加到 当前分组」（还没加）。
    * 记录存 config.skSim[代码]，不跟自选绑：没加自选的也能先记 */
   const renderSim = () => {
-    const it = cur, q = quotes.get(it.c), price = q && q.price, list = skSims(it.c), sum = skSimSum(it.c, price);
-    const pc = p => price == null ? '' : skPct((price - p) / p * 100);
-    const thisYear = new Date().getFullYear();
-    const md = t => { const d = new Date(t); return `${d.getFullYear() !== thisYear ? d.getFullYear() % 100 + '/' : ''}${d.getMonth() + 1}/${d.getDate()}`; };
-    const pnl = sum && sum.pnl != null ? ` · ${sum.pnl >= 0 ? '+' : '-'}${Math.abs(sum.pnl) < 0.005 ? '0' : skBig(Math.abs(sum.pnl))}` : '';
-    $('.chips', fDet).innerHTML = sum ? `<span class="sum ${sum.pct == null ? 'flat' : skCls(sum.pct)}" title="模拟持仓：成本 ${skPrice(it.m, sum.cost)}${sum.qty ? '，共 ' + sum.qty : ''}">成本 ${skPrice(it.m, sum.cost)}${sum.pct == null ? '' : ' · ' + skPct(sum.pct)}${pnl}</span>`
-      + list.map(r => `<span class="rec" data-id="${r.id}" title="${esc(new Date(r.t).toLocaleString())} 买入 ${skPrice(it.m, r.p)}${r.q ? ' × ' + r.q : ''}">${md(r.t)} ${skPrice(it.m, r.p)}${r.q ? '×' + r.q : ''} <b class="${price == null ? '' : skCls(price - r.p)}">${pc(r.p)}</b><i class="x" title="删除这笔">✕</i></span>`).join('')
-      : '<span class="tip">模拟线：记一笔买入，K 线上画出买入价位</span>';
+    const it = cur, q = quotes.get(it.c), price = q && q.price, list = skSims(it.c);
+    $('.chips', fDet).innerHTML = list.length ? list.map(r => `<span class="rec" data-id="${r.id}">买入 ${skPrice(it.m, r.p)}${
+      price == null ? '' : ` <b class="${skCls(price - r.p)}">${skPct((price - r.p) / r.p * 100)}</b>`}<i class="x" title="删除这条线">✕</i></span>`).join('')
+      : '<span class="tip">模拟买入：填一个买入价，K 线上画一条虚线</span>';
     fDet.querySelectorAll('.chips .rec .x').forEach(x => x.onclick = () => {
       const id = +x.parentNode.dataset.id;
       const rest = skSims(it.c).filter(r => r.id !== id);
@@ -1509,31 +1500,19 @@ function mountStocks(body) {
   const closeGpop = () => { const p = $('.sk-gpop', fDet); if (p) p.hidden = true; };
   addEventListener('pointerdown', closeGpop);
   const bindSimForm = () => {
-    const form = $('.sk-simform', fDet), add = $('.sim-add', fDet), pick = $('.f-pick', fDet);
-    const fT = $('.f-t', form), fP = $('.f-p', form), fQ = $('.f-q', form);
-    const pad = n => String(n).padStart(2, '0');
-    const local = t => { const d = new Date(t); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`; };
-    const fix = p => +p.toFixed(skDec(cur.m, Math.abs(p)));
-    const close = () => { form.hidden = true; add.hidden = false; chart.pick(null); pick.classList.remove('on'); };
+    const form = $('.sk-simform', fDet), add = $('.sim-add', fDet), fP = $('.f-p', form);
+    const close = () => { form.hidden = true; add.hidden = false; };
     add.onclick = () => {
       const q = quotes.get(cur.c);
-      fT.value = local(Date.now());
-      fP.value = q && q.price != null ? fix(q.price) : '';
-      fQ.value = '';
+      fP.value = q && q.price != null ? +q.price.toFixed(skDec(cur.m, Math.abs(q.price))) : '';
       form.hidden = false; add.hidden = true;
       fP.focus(); fP.select();
     };
-    pick.onclick = () => {
-      if (pick.classList.toggle('on')) chart.pick(({ t, p }) => { pick.classList.remove('on'); fT.value = local(t); fP.value = fix(p); fP.focus(); });
-      else chart.pick(null);
-    };
     $('.f-no', form).onclick = close;
     $('.f-ok', form).onclick = () => {
-      const t = new Date(fT.value).getTime(), p = +fP.value, q = +fQ.value;
-      if (!Number.isFinite(t)) return fT.focus();
+      const p = +fP.value;
       if (!(p > 0)) return fP.focus();
-      const rec = { id: Date.now(), t, p, ...(q > 0 ? { q } : {}) };
-      config.skSim = { ...(config.skSim || {}), [cur.c]: [...skSims(cur.c), rec].sort((a, b) => a.t - b.t) };
+      config.skSim = { ...(config.skSim || {}), [cur.c]: [...skSims(cur.c), { id: Date.now(), p }] };
       saveSoon(['skSim']);
       close(); renderSim();
     };
@@ -1581,7 +1560,7 @@ function mountStocks(body) {
       if (!alive || my !== kseq || cur !== it || tf !== t) return;
       const q = quotes.get(it.c), last = d.bars[d.bars.length - 1];
       const p = last ? last.c : q ? q.price : 1;
-      chart.set(d, { dec: skDec(it.m, p), prev: q && q.prev, session: SK_SESSION[it.m], volUnit: it.m === 'cn' ? '手' : '', barEnd: it.m !== 'crypto',
+      chart.set(d, { dec: skDec(it.m, p), prev: q && q.prev, session: SK_SESSION[it.m], volUnit: it.m === 'cn' ? '手' : '',
         empty: t === 'min' ? '今天还没有分时数据（未开盘 / 休市）' : '暂无数据' }, keepView);
     } catch (e) {
       if (alive && my === kseq && !keepView) chart.clear('K 线获取失败：' + String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
