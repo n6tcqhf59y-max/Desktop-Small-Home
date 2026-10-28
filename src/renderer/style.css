@@ -281,10 +281,23 @@ body.edit .mod.active .size{display:block;position:absolute;bottom:8px;left:12px
 .news .sum{font-size:13.5px;font-weight:400;line-height:1.55;margin-top:5px;color:rgba(255,255,255,.92);cursor:default}
 .news .sum .go{margin-left:6px;color:#9cd2ff;cursor:pointer;white-space:nowrap}
 .news .sum .go:hover{text-decoration:underline}
-.news li.nw-hot{display:flex;gap:8px;align-items:flex-start}
-.news li.nw-hot>div{flex:1;min-width:0}
-.news .rk{flex:none;min-width:20px;text-align:center;font-size:15px;font-weight:800;line-height:23px;color:var(--muted)}
-.news .rk.top{color:#ff8a5c}
+/* 话题筛选：比时间段那排小一号，均分一行；模块太窄放不下就横着滚 */
+.nw-topic{display:flex;gap:3px;margin-bottom:6px;flex:none;overflow-x:auto;scrollbar-width:none}
+.nw-topic::-webkit-scrollbar{display:none}
+.nw-topic i{flex:1 0 auto;text-align:center;font-style:normal;font-size:12px;font-weight:600;padding:3px 5px;border-radius:999px;cursor:pointer;color:var(--muted);background:rgba(255,255,255,.08)}
+.nw-topic i:hover{color:#fff}
+.nw-topic i.on{background:rgba(255,255,255,.92);color:#15171c;text-shadow:none}
+.news .tg{font-weight:600;font-size:11px;padding:0 5px;margin-right:6px;border-radius:4px;background:rgba(255,255,255,.14);opacity:.9}
+/* 日程：左边一列日期 + 时刻，已过去的变淡，importance 4（议息、非农这种）左边亮一道 */
+.news li.nw-cal{display:flex;gap:10px;align-items:flex-start;font-size:14.5px}
+.news li.nw-cal>div{flex:1;min-width:0}
+.news .nw-cal .when{flex:none;width:38px;text-align:center;font-size:12px;font-weight:700;line-height:1.3;opacity:.85}
+.news .nw-cal .when i{display:block;font-style:normal;font-weight:500;font-size:11.5px;opacity:.75}
+.news li.nw-cal.past{opacity:.6}
+.news li.nw-cal.key .when{color:#ffb35c}
+.news .nw-cal .act{font-weight:700;color:#fff;opacity:1}
+.mod.news .nw-more{font-size:12.5px;text-align:center;padding:5px 0;color:var(--muted);cursor:pointer}
+.mod.news .nw-more:hover{color:#fff}
 
 /* ---- 新闻卡片 + 四套主题（.body[data-theme]）：玻璃跟天气 / 股票同款毛玻璃，深色 / 墨黑 / 报纸是实底 ---- */
 .mod.news::before{display:none}
@@ -309,6 +322,8 @@ body.edit .mod.active .size{display:block;position:absolute;bottom:8px;left:12px
 [data-theme="dark"] .news li{border-bottom-color:rgba(255,255,255,.06)}
 [data-theme="dark"] .news li span,[data-theme="dark"] .nw-range i{color:rgba(255,255,255,.6)}
 [data-theme="dark"] .nw-range{background:#23262e}
+[data-theme="dark"] .nw-topic i{background:#23262e;color:rgba(255,255,255,.6)}
+[data-theme="dark"] .nw-topic i.on{background:rgba(255,255,255,.92);color:#15171c}
 [data-theme="dark"] .news .sum{color:rgba(255,255,255,.75)}
 
 /* 墨黑：终端风，琥珀色标题、等宽时间、细线框 */
@@ -316,15 +331,19 @@ body.edit .mod.active .size{display:block;position:absolute;bottom:8px;left:12px
 [data-theme="ink"] .nw-range{background:none;border:1px solid #2b2b2e;border-radius:6px}
 [data-theme="ink"] .nw-range i{color:#888;border-radius:3px}
 [data-theme="ink"] .nw-range i.on{background:#f5a623;color:#0a0a0b}
+[data-theme="ink"] .nw-topic i{background:none;border:1px solid #2b2b2e;border-radius:4px;color:#888}
+[data-theme="ink"] .nw-topic i.on{background:#f5a623;border-color:#f5a623;color:#0a0a0b}
+[data-theme="ink"] .news .tg{background:none;border:1px solid #444;color:#aaa;border-radius:2px}
+[data-theme="ink"] .news .nw-cal .act{color:#f5a623}
 [data-theme="ink"] .news li{border-bottom:1px dashed #2a2a2d}
-[data-theme="ink"] .news li .tt,[data-theme="ink"] .news li.nw-hot>div{color:#e6e6e6}
+[data-theme="ink"] .news li .tt{color:#e6e6e6}
 [data-theme="ink"] .news li span{color:#8a8a8a;opacity:1;font-family:"Cascadia Mono",Consolas,monospace;font-size:11.5px}
 [data-theme="ink"] .news .imp{background:none;border:1px solid #f5a623;color:#f5a623;border-radius:2px}
 [data-theme="ink"] .news .imp.big{border-color:#ff5468;color:#ff5468}
 [data-theme="ink"] .news .sum{color:#a8a8a8}
 [data-theme="ink"] .news .sum .go{color:#f5a623}
-[data-theme="ink"] .news .rk{font-family:"Cascadia Mono",Consolas,monospace;color:#666}
-[data-theme="ink"] .news .rk.top{color:#f5a623}
+[data-theme="ink"] .news .nw-cal .when{font-family:"Cascadia Mono",Consolas,monospace;color:#8a8a8a}
+[data-theme="ink"] .news li.nw-cal.key .when{color:#f5a623}
 
 /* 报纸：米白底、宋体粗标题、深色字 */
 .mod.news>.body[data-theme="paper"]{background:#f4f1ea;color:#1d1d1f;backdrop-filter:none;border:1px solid rgba(0,0,0,.06);box-shadow:0 18px 50px rgba(0,0,0,.28);text-shadow:none}
@@ -333,14 +352,18 @@ body.edit .mod.active .size{display:block;position:absolute;bottom:8px;left:12px
 [data-theme="paper"] .nw-range{background:rgba(0,0,0,.06)}
 [data-theme="paper"] .nw-range i{color:rgba(0,0,0,.55)}
 [data-theme="paper"] .nw-range i.on{background:#1d1d1f;color:#fff}
+[data-theme="paper"] .nw-topic i{background:rgba(0,0,0,.06);color:rgba(0,0,0,.55)}
+[data-theme="paper"] .nw-topic i:hover,[data-theme="paper"] .nw-more:hover{color:#000}
+[data-theme="paper"] .nw-topic i.on{background:#1d1d1f;color:#fff}
+[data-theme="paper"] .news .tg{background:rgba(0,0,0,.08)}
+[data-theme="paper"] .news .nw-cal .act{color:#c8402a}
 [data-theme="paper"] .news li{border-bottom-color:rgba(0,0,0,.1)}
-[data-theme="paper"] .news li .tt,[data-theme="paper"] .news li.nw-hot>div{font-family:"Songti SC","SimSun","Noto Serif SC",serif;font-weight:700;color:#1d1d1f}
+[data-theme="paper"] .news li .tt{font-family:"Songti SC","SimSun","Noto Serif SC",serif;font-weight:700;color:#1d1d1f}
 [data-theme="paper"] .news li span{color:rgba(0,0,0,.55);opacity:1;font-family:"Microsoft YaHei UI",sans-serif;font-weight:400}
 [data-theme="paper"] .news .sum{color:#3a3a3a}
 [data-theme="paper"] .news .sum .go{color:#0a5bd8}
 [data-theme="paper"] .nw-note,[data-theme="paper"] .empty{color:rgba(0,0,0,.5)}
-[data-theme="paper"] .news .rk{color:rgba(0,0,0,.4)}
-[data-theme="paper"] .news .rk.top{color:#c8402a}
+[data-theme="paper"] .news li.nw-cal.key .when{color:#c8402a}
 
 /* ================= 图标模块 ================= */
 .pager{flex:1;min-height:0;overflow:hidden;position:relative}
@@ -975,6 +998,13 @@ body.tg-dragging,body.tg-dragging *{cursor:grabbing!important;user-select:none!i
 .tg-sheet .tg-main::-webkit-scrollbar-thumb{background:rgba(90,62,30,.3);border-radius:3px}
 .tg-sheet .tg-img{max-width:260px;max-height:180px}
 .tg-sheet .tg-img.big{max-width:100%;max-height:none}
+/* 文字里的勾选框（行首 ☐ / ☑ 画成的方框）：勾了整行划横线变淡 */
+.tg-ck{display:inline-block;width:14px;height:14px;margin:0 7px 0 1px;vertical-align:-2px;box-sizing:border-box;border:1.5px solid rgba(59,42,23,.6);border-radius:3px;
+  cursor:pointer;user-select:none;position:relative;transition:background .15s,border-color .15s}
+.tg-ck:hover{border-color:var(--ink)}
+.tg-li.on .tg-ck{background:var(--ok);border-color:var(--ok)}
+.tg-li.on .tg-ck::after{content:"";position:absolute;left:3.5px;top:.5px;width:3.5px;height:7px;border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg)}
+.tg-li.on{color:var(--mute);text-decoration:line-through;text-decoration-color:rgba(59,42,23,.55)}
 /* 点开时无关的东西隐去：输入框、整个列表（这一条的字已经由上面那层接管） */
 .tg-card .tg-add,.tg-card .tg-body{transition:opacity .18s,visibility 0s}
 /* 淡完再 visibility:hidden，展开 / 收回那几帧不用再画它们 */

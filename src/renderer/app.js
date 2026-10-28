@@ -395,6 +395,8 @@ const MENU_ICONS = {
   trash:  svg('<path d="M2.5 4.2h11M6.2 4.2V2.8a.8.8 0 0 1 .8-.8h2a.8.8 0 0 1 .8.8v1.4M3.8 4.2l.6 8.6a1 1 0 0 0 1 .9h5.2a1 1 0 0 0 1-.9l.6-8.6M6.6 7v4M9.4 7v4"/>'),
   info:   svg('<circle cx="8" cy="8" r="6"/><path d="M8 7.2v4M8 4.9v.1"/>'),
   more:   svg('<circle cx="3.6" cy="8" r=".6" fill="currentColor"/><circle cx="8" cy="8" r=".6" fill="currentColor"/><circle cx="12.4" cy="8" r=".6" fill="currentColor"/>'),
+  check:  svg('<rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="m5.2 8.2 2 2 3.8-4.2"/>'),
+  uncheck: svg('<rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5.5 8h5"/>'),
 };
 
 // 空白处右键的「新建」菜单：[类型, 文字, 图标]，类型对应 main.js 的 NEW_TYPES
@@ -2247,27 +2249,39 @@ function mountEcon(body) {
 }
 
 /* ===================== 新闻 =====================
- * 不分类：财经快讯（市场 / 国际 / 国内）全部放一起，最上面是这段时间的热搜前 5（可在设置里关掉）。
- * 设置（编辑态，模块外的设置条）：config.newsTheme 主题、config.newsHot 是否显示热搜 */
+ * 只放跟股票有关的（筛选规则在 src/news.js）：上面一排时间段，下面一排话题（美联储 / 财报 / AI / 美国 / 科技 / 宏观 / 行情）。
+ * 今日 / 昨日 / 前日的列表最上面是「日程」：议息会议、大厂财报电话会、中期选举、CPI / 非农，带预期 / 前值 / 公布值，点开看前瞻。
+ * 设置（编辑态，模块外的设置条）：config.newsTheme 主题、config.newsCal 是否显示日程；话题记在 config.tabs.newsTopic */
 const NW_THEMES = [['glass', '玻璃'], ['dark', '深色'], ['ink', '墨黑'], ['paper', '报纸']];
-const NW_HOT = [['1', '显示'], ['0', '隐藏']];
+const NW_CAL = [['1', '显示'], ['0', '隐藏']];
 const NW_RANGES = [['today', '今日'], ['d1', '昨日'], ['d2', '前日'], ['week', '近一周'], ['month', '近一月']];
+const NW_TOPICS = [['all', '全部'], ['fed', '美联储'], ['earn', '财报'], ['ai', 'AI'], ['us', '美国'], ['tech', '科技'], ['macro', '宏观'], ['mkt', '行情']];
+const NW_CAL_FOLD = 5;   // 日程默认露几条，其余点「更多」
 const nwHm = t => { const d = new Date(t); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
 const nwMd = t => { const d = new Date(t); return `${d.getMonth() + 1}/${d.getDate()}`; };
-const nwHeat = v => v >= 1e8 ? (v / 1e8).toFixed(1) + '亿' : v >= 1e4 ? Math.round(v / 1e4) + '万' : String(v);
+// 日程的日期：今天 / 明天 / 周几 + 月日
+const nwDay = t => {
+  const d = new Date(t), a = new Date(); a.setHours(0, 0, 0, 0);
+  const diff = Math.round((new Date(d).setHours(0, 0, 0, 0) - a) / 864e5);
+  return diff === 0 ? '今天' : diff === 1 ? '明天' : diff === -1 ? '昨天' : '周' + '日一二三四五六'[d.getDay()];
+};
 
 function mountNews(body) {
   let alive = true, retry = null;
-  const cache = {};   // range → 接口返回
+  const cache = {};   // 「话题|时间段」→ 接口返回
   const open = new Set();   // 展开了摘要的条目（按链接记）
+  const calMore = new Set();   // 日程展开了全部的时间段
   const range = () => { const v = (config.tabs || {}).newsRange; return NW_RANGES.some(r => r[0] === v) ? v : 'today'; };
+  const topic = () => { const v = (config.tabs || {}).newsTopic; return NW_TOPICS.some(r => r[0] === v) ? v : 'all'; };
+  const key = g => topic() + '|' + g;
   const theme = () => NW_THEMES.some(t => t[0] === config.newsTheme) ? config.newsTheme : 'glass';
-  const showHot = () => config.newsHot !== false;
+  const showCal = () => config.newsCal !== false;
 
   // 五个时间段是一个五面棱柱，切换时转过去；每面有自己的列表，滚动位置互不影响
   body.innerHTML = `<div class="nw-main">
     <div class="sk-head"><span class="title">新闻</span><span class="time"></span></div>
     <div class="nw-range">${NW_RANGES.map(([v, n]) => `<i data-r="${v}">${n}</i>`).join('')}</div>
+    <div class="nw-topic">${NW_TOPICS.map(([v, n]) => `<i data-t="${v}">${n}</i>`).join('')}</div>
     <div class="stage nw-stage"><div class="cube">${NW_RANGES.map(([v]) => `<div class="face nw-face" data-r="${v}"><ul class="list news"></ul></div>`).join('')}</div></div></div>`;
   const main = $('.nw-main', body);
   const faces = [...body.querySelectorAll('.nw-face')];
@@ -2276,41 +2290,59 @@ function mountNews(body) {
 
   const renderCfg = () => {
     const seg = (key, opts, cur) => `<div class="ec-seg" data-key="${key}">${opts.map(([v, n]) => `<i data-v="${v}" class="${v === cur ? 'on' : ''}">${n}</i>`).join('')}</div>`;
-    cfg.innerHTML = `<span>主题</span>${seg('newsTheme', NW_THEMES, theme())}<span>热搜</span>${seg('newsHot', NW_HOT, showHot() ? '1' : '0')}`;
+    cfg.innerHTML = `<span>主题</span>${seg('newsTheme', NW_THEMES, theme())}<span>日程</span>${seg('newsCal', NW_CAL, showCal() ? '1' : '0')}`;
     cfg.querySelectorAll('.ec-seg i').forEach(i => i.onclick = () => {
       const key = i.parentNode.dataset.key;
-      config[key] = key === 'newsHot' ? i.dataset.v === '1' : i.dataset.v; saveSoon([key]);
+      config[key] = key === 'newsCal' ? i.dataset.v === '1' : i.dataset.v; saveSoon([key]);
       renderCfg(); render();
     });
     placeCfg();
   };
 
+  const tagName = k => (NW_TOPICS.find(t => t[0] === k) || [, ''])[1];
   const newsItem = (n, k, g) => {
     const imp = n.w >= 5 ? '<em class="imp big">重大</em>' : n.w >= 3.5 ? '<em class="imp">重要</em>' : '';
     const when = g === 'week' || g === 'month' ? `${nwMd(n.t)} ${nwHm(n.t)}` : nwHm(n.t);
+    // 话题标签：选了某个话题时不再重复标它
+    const tags = (n.tags || []).filter(t => t !== topic()).slice(0, 2).map(t => `<b class="tg">${tagName(t)}</b>`).join('');
     const isOpen = open.has(n.url);
     return `<li class="nw-it ${isOpen ? 'open' : ''}" data-k="${k}">
-      <div class="tt">${imp}${esc(n.title)}</div><span>${esc(n.src)} · ${when}</span>
+      <div class="tt">${imp}${esc(n.title)}</div><span>${tags}${esc(n.src)} · ${when}</span>
       ${isOpen ? `<p class="sum">${esc(n.sum)}<a class="go">原文 ↗</a></p>` : ''}</li>`;
   };
-  const hotItem = (n, k) => {
-    const meta = [n.src, n.heat ? `热度 ${nwHeat(n.heat)}` : '', n.days ? `上榜 ${n.days} 天` : ''].filter(Boolean).join(' · ');
-    return `<li class="nw-hot" data-h="${k}"><b class="rk ${n.rank <= 3 ? 'top' : ''}">${n.rank}</b><div>${esc(n.title)}<span>${esc(meta)}</span></div></li>`;
+  // 日程一行：左边日期 / 时刻，右边事件 + 预期 / 前值（公布了就是公布值）
+  const calItem = (c, k) => {
+    const u = c.unit && c.unit !== '%' ? '' : c.unit;
+    const nums = [c.actual ? `<b class="act">公布 ${esc(c.actual)}${u}</b>` : '', c.forecast ? `预期 ${esc(c.forecast)}${u}` : '',
+      c.previous ? `前值 ${esc(c.previous)}${u}` : ''].filter(Boolean).join(' · ');
+    const isOpen = open.has('cal' + c.t + c.title);
+    return `<li class="nw-cal ${c.t < Date.now() ? 'past' : ''} ${c.star >= 4 ? 'key' : ''} ${isOpen ? 'open' : ''}" data-c="${k}">
+      <b class="when">${nwDay(c.t)}<i>${c.allDay ? nwMd(c.t) : nwHm(c.t)}</i></b>
+      <div><div class="tt">${esc(c.title)}</div>${nums ? `<span>${nums}</span>` : ''}
+      ${isOpen ? `<p class="sum">${esc(c.sum)}<a class="go">详情 ↗</a></p>` : ''}</div></li>`;
   };
 
   // 画某个时间段那一面（保持它自己的滚动位置）
   const renderFace = g => {
-    const r = cache[g], box = $('.list', faces[NW_RANGES.findIndex(x => x[0] === g)]);
-    const list = r ? r.list : [], hot = r && showHot() ? r.hot || [] : [];
+    const r = cache[key(g)], box = $('.list', faces[NW_RANGES.findIndex(x => x[0] === g)]);
+    const list = r ? r.list : [], calAll = r && showCal() ? r.cal || [] : [];
+    const cal = calMore.has(g) ? calAll : calAll.slice(0, NW_CAL_FOLD);
     const keep = box.scrollTop;
     box.innerHTML = !r ? '<div class="empty">加载中…</div>' : `${
-      hot.length ? `<div class="nw-sec">热搜</div>${hot.map(hotItem).join('')}`
-        : showHot() && r.hotNote ? `<div class="nw-note">${esc(r.hotNote)}</div>` : ''}${
-      hot.length ? '<div class="nw-sec">新闻</div>' : ''}${
+      cal.length ? `<div class="nw-sec">${g === 'today' ? '接下来' : '当天日程'}</div>${cal.map(calItem).join('')}${
+        calAll.length > NW_CAL_FOLD ? `<div class="nw-more">${calMore.has(g) ? '收起 ▴' : `更多日程（${calAll.length - NW_CAL_FOLD}）▾`}</div>` : ''}
+        <div class="nw-sec">新闻</div>` : ''}${
       r.note ? `<div class="nw-note">${esc(r.note)}</div>` : ''}${
-      list.length ? list.map((n, k) => newsItem(n, k, g)).join('') : `<div class="empty">${g === 'today' ? '今天还没有重要新闻' : '这段时间没有记录'}</div>`}`;
+      list.length ? list.map((n, k) => newsItem(n, k, g)).join('') : `<div class="empty">${g === 'today' ? '今天还没有相关新闻' : '这段时间没有记录'}</div>`}`;
     box.scrollTop = keep;
-    box.querySelectorAll('li.nw-hot').forEach(li => li.onclick = () => desk.openUrl(hot[+li.dataset.h].url));
+    const more = $('.nw-more', box);
+    if (more) more.onclick = () => { calMore.has(g) ? calMore.delete(g) : calMore.add(g); renderFace(g); };
+    box.querySelectorAll('li.nw-cal').forEach(li => li.onclick = e => {
+      const c = cal[+li.dataset.c], id = 'cal' + c.t + c.title;
+      if (!c.sum || e.target.closest('.go')) return desk.openUrl(c.url);
+      open.has(id) ? open.delete(id) : open.add(id);
+      renderFace(g);
+    });
     box.querySelectorAll('li.nw-it').forEach(li => li.onclick = e => {
       const n = list[+li.dataset.k];
       // 有摘要：点一下展开，再点「原文」才打开网页；没摘要的直接打开
@@ -2319,11 +2351,12 @@ function mountNews(body) {
       renderFace(g);
     });
   };
-  // 头部和选中的时间段；anim = false 时直接摆到位不转
+  // 头部和选中的时间段 / 话题；anim = false 时直接摆到位不转
   const show = (anim = true) => {
-    const r = cache[range()];
+    const r = cache[key(range())];
     $('.time', main).textContent = r && r.updated ? nwHm(r.updated) + ' 更新' : '';
     main.querySelectorAll('.nw-range i').forEach(i => i.classList.toggle('on', i.dataset.r === range()));
+    main.querySelectorAll('.nw-topic i').forEach(i => i.classList.toggle('on', i.dataset.t === topic()));
     spin.turn(NW_RANGES.findIndex(x => x[0] === range()), anim);
   };
   const render = () => { body.dataset.theme = theme(); NW_RANGES.forEach(([g]) => renderFace(g)); show(false); };
@@ -2333,21 +2366,28 @@ function mountNews(body) {
     config.tabs = { ...(config.tabs || {}), newsRange: i.dataset.r }; saveSoon(['tabs']);
     show(); load();
   });
+  // 换话题：每一面都按新话题重画（没拉过的先显示「加载中」），当前面去拉
+  main.querySelectorAll('.nw-topic i').forEach(i => i.onclick = () => {
+    if (i.dataset.t === topic()) return;
+    config.tabs = { ...(config.tabs || {}), newsTopic: i.dataset.t }; saveSoon(['tabs']);
+    faces.forEach(f => { $('.list', f).scrollTop = 0; });
+    render(); load();
+  });
 
   const load = async () => {
-    const g = range();
+    const g = range(), k = key(g);
     clearTimeout(retry);
     try {
-      const r = await desk.news('all', g);
+      const r = await desk.news(topic(), g);
       if (!alive) return;
-      cache[g] = r;
-      renderFace(g);
-      if (g === range()) $('.time', main).textContent = r.updated ? nwHm(r.updated) + ' 更新' : '';
+      cache[k] = r;
+      if (k === key(g)) renderFace(g);
+      if (k === key(range())) $('.time', main).textContent = r.updated ? nwHm(r.updated) + ' 更新' : '';
       // 后台还在补拉（第一次运行要往回翻一个月），过一会儿再要一次
       if (r.busy) retry = setTimeout(load, 15000);
     } catch {
       if (!alive) return;
-      if (!cache[g]) { cache[g] = { list: [], note: '获取失败，稍后自动重试' }; renderFace(g); }
+      if (!cache[k]) { cache[k] = { list: [], note: '获取失败，稍后自动重试' }; if (k === key(g)) renderFace(g); }
       retry = setTimeout(load, 60000);
     }
   };
@@ -2708,13 +2748,39 @@ function mountTags(body) {
     d.done = d.done.filter(it => Date.now() - (it.doneAt || 0) < TG_KEEP);
     return d.done.length !== n;
   };
+  /* 勾选框：存在文字里，行首「☐ 」= 没勾、「☑ 」= 勾了（旧数据、复制出去都还是普通文字）。
+   * 画的时候这种行包成 .tg-li（勾了加 .on 划横线），行首换成 .tg-ck 方框（不可编辑，点它切换） */
+  const CK_RE = /^([☐☑]) ?/;
+  const ckEl = () => {
+    const b = document.createElement('i');
+    b.className = 'tg-ck'; b.contentEditable = 'false';
+    return b;
+  };
+  const paintText = (el, v) => {
+    const lines = v.split('\n');
+    let buf = '';
+    const flush = () => { if (!buf) return; const sp = document.createElement('span'); sp.className = 'tg-tx'; sp.textContent = buf; el.appendChild(sp); buf = ''; };
+    lines.forEach((ln, i) => {
+      const nl = i < lines.length - 1 ? '\n' : '', m = ln.match(CK_RE);
+      if (!m) { buf += ln + nl; return; }
+      flush();
+      const li = document.createElement('span');
+      li.className = 'tg-li' + (m[1] === '☑' ? ' on' : '');
+      li.append(ckEl(), document.createTextNode(ln.slice(m[0].length)));
+      el.appendChild(li);
+      buf += nl;
+    });
+    flush();
+  };
   const paint = (el, parts) => {
     el.innerHTML = '';
     for (const p of parts) {
       if (p.t === 'img') { const im = document.createElement('img'); im.className = 'tg-img'; im.src = p.v; el.appendChild(im); }
-      else { const sp = document.createElement('span'); sp.className = 'tg-tx'; sp.textContent = p.v; el.appendChild(sp); }
+      else paintText(el, p.v);
     }
   };
+  // 点方框：切换这一行勾没勾（只改画面，存不存由调用方定）
+  const toggleCk = ck => { const li = ck.closest('.tg-li'); if (li) li.classList.toggle('on'); };
 
   const render = () => {
     if (purge()) save();
@@ -2757,8 +2823,10 @@ function mountTags(body) {
     main.className = 'tg-main clip' + (isDone ? ' done' : '');
     paint(main, it.parts);
     const clamped = () => main.classList.contains('clip') && main.scrollHeight > main.clientHeight + 1;
-    main.onclick = () => {
+    main.onclick = e => {
       if (Date.now() - dragEndedAt < 250) return;
+      // 列表里直接点方框也能勾，不用先展开
+      if (e.target.classList.contains('tg-ck')) { toggleCk(e.target); it.parts = serialize(main); save(); return; }
       openSolo(it, isDone, row, main);
     };
     row.append(cb, main);
@@ -2972,6 +3040,7 @@ function mountTags(body) {
     const walk = node => {
       for (const ch of node.childNodes) {
         if (ch.nodeType === 3) text(ch.nodeValue);
+        else if (ch.classList && ch.classList.contains('tg-ck')) { if (!endsNL()) text('\n'); text(ch.closest('.tg-li.on') ? '☑ ' : '☐ '); }
         else if (ch.nodeName === 'IMG') { if (ch.src) parts.push({ t: 'img', v: ch.src }); }
         else if (ch.nodeName === 'BR') text('\n');
         else if (ch.nodeType === 1) { if (/^(DIV|P)$/.test(ch.nodeName) && !endsNL()) text('\n'); walk(ch); }
@@ -2982,6 +3051,42 @@ function mountTags(body) {
     const tail = parts[parts.length - 1];
     if (tail && tail.t === 'text') { tail.v = tail.v.replace(/\s+$/, ''); if (!tail.v) parts.pop(); }
     return parts.filter(p => p.t === 'img' || p.v);
+  };
+  /* 选区覆盖到的每一行加上（add）/ 去掉行首勾选框。做法：选区两头插两个占位字符 → 整段序列化成文字按行改 →
+   * 重画 → 找回占位字符的位置恢复选区再删掉它们。图片先换成占位字符参与分行，改完再换回去 */
+  const setChecks = (root, add) => {
+    const sel = getSelection();
+    if (!sel.rangeCount) return;
+    const r = sel.getRangeAt(0), A = '\uE000', B = '\uE001', IMG = '\uE002';
+    const re = r.cloneRange(); re.collapse(false); re.insertNode(document.createTextNode(B));
+    const rs = r.cloneRange(); rs.collapse(true); rs.insertNode(document.createTextNode(A));
+    const imgs = [];
+    const str = serialize(root).map(p => p.t === 'img' ? (imgs.push(p.v), IMG) : p.v).join('');
+    const i0 = str.indexOf(A), i1 = str.indexOf(B);
+    if (i0 < 0 || i1 < 0) return;
+    const ls = str.lastIndexOf('\n', i0) + 1, le = str.indexOf('\n', i1) < 0 ? str.length : str.indexOf('\n', i1);
+    const bare = ln => ln.replace(/[\uE000\uE001]/g, '');
+    const lines = str.slice(ls, le).split('\n');
+    // 加的时候跳过空行；全是空行（光标停在空行上）就照加，方便从空行开始写清单
+    const blank = ln => !bare(ln).replace(CK_RE, '').trim();
+    const all = lines.every(blank);
+    const out = lines.map(ln => {
+      const lead = ln.match(/^[\uE000\uE001]*/)[0], rest = ln.slice(lead.length);
+      if (add) return CK_RE.test(rest) || (!all && blank(ln)) ? ln : lead + '☐ ' + rest;
+      return lead + rest.replace(CK_RE, '');
+    });
+    const s2 = str.slice(0, ls) + out.join('\n') + str.slice(le);
+    let k = 0;
+    const parts = [];
+    s2.split(IMG).forEach((t, i) => { if (i) parts.push({ t: 'img', v: imgs[k++] }); if (t) parts.push({ t: 'text', v: t }); });
+    paint(root, parts);
+    const find = ch => {
+      const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let n; (n = w.nextNode());) { const i = n.nodeValue.indexOf(ch); if (i >= 0) { n.deleteData(i, 1); return [n, i]; } }
+      return null;
+    };
+    const a = find(A), b = find(B);
+    if (a && b) { const nr = document.createRange(); nr.setStart(a[0], a[1]); nr.setEnd(b[0], b[1]); sel.removeAllRanges(); sel.addRange(nr); }
   };
   const syncEmpty = () => input.classList.toggle('empty', !input.textContent && !input.querySelector('img'));
   const isEmpty = () => !input.textContent.trim() && !input.querySelector('img');
@@ -3186,11 +3291,30 @@ function mountTags(body) {
     };
     const paste = e => onPaste(tx, e);
     // 点到字外面 = 存了收起（切到别的窗口不收，回来接着写）
-    const outside = e => { if (!sh.contains(e.target)) close(true); };
+    const outside = e => { if (!sh.contains(e.target) && !e.target.closest('#ctx')) close(true); };
     const editMo = new MutationObserver(() => { if (document.body.classList.contains('edit')) close(true, true); });
     editMo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
     tx.addEventListener('keydown', onKey); tx.addEventListener('paste', paste);
-    tx.addEventListener('click', e => { if (e.target.classList.contains('tg-img')) e.target.classList.toggle('big'); });
+    tx.addEventListener('click', e => {
+      if (e.target.classList.contains('tg-img')) e.target.classList.toggle('big');
+      else if (e.target.classList.contains('tg-ck')) toggleCk(e.target);   // 跟改字一样，收起时一起存
+    });
+    // 选中几行右键：加 / 去掉勾选框。菜单一点焦点和选区就没了，先把选区记下来，点菜单时放回去再改
+    tx.addEventListener('contextmenu', e => {
+      e.preventDefault(); e.stopPropagation();
+      const sel = getSelection();
+      if (!sel.rangeCount || !tx.contains(sel.getRangeAt(0).commonAncestorContainer)) return;
+      const range = sel.getRangeAt(0).cloneRange();
+      const has = [...tx.querySelectorAll('.tg-li')].some(li => range.intersectsNode(li));
+      const run = add => () => {
+        tx.focus();
+        const s2 = getSelection(); s2.removeAllRanges(); s2.addRange(range);
+        setChecks(tx, add);
+      };
+      const items = [{ label: '添加勾选框', icon: 'check', run: run(true) }];
+      if (has) items.push({ label: '去掉勾选框', icon: 'uncheck', run: run(false) });
+      openListMenu(e.clientX, e.clientY, sh, items);
+    });
     document.addEventListener('pointerdown', outside, true);
     solo = { close };
   };
