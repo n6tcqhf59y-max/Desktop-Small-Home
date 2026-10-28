@@ -569,7 +569,7 @@ body.edit #editBar{transform:translate(-50%,0)}
 .sk-simform .f-p{width:90px} .sk-simform .f-q{width:70px}
 .sk-simbar .tot{white-space:nowrap;padding:1px 8px;border-radius:6px;background:rgba(255,154,60,.28);border:1px solid rgba(255,154,60,.7);color:#ffd2a8;font-weight:600}
 .sk-simbar .tot b.up{color:var(--up)} .sk-simbar .tot b.down{color:var(--down)}
-.sk-simtot{display:flex;flex-wrap:wrap;gap:4px 16px;margin:6px 0 8px;padding:7px 10px;border-radius:10px;font-size:12px;font-variant-numeric:tabular-nums;
+.sk-simtot{display:flex;flex-wrap:wrap;gap:4px 16px;margin:0 0 6px;padding:7px 10px;border-radius:10px;font-size:12px;font-variant-numeric:tabular-nums;
   background:rgba(255,154,60,.12);border:1px solid rgba(255,154,60,.35);color:rgba(255,255,255,.7)}
 .sk-simtot b{font-size:14px;font-weight:700;color:#fff;margin-left:4px} .sk-simtot b.up{color:var(--up)} .sk-simtot b.down{color:var(--down)}
 .mod.sk-full .sk-sim{font-size:14px;margin:4px 0 8px} .mod.sk-full .sk-btn,.mod.sk-full .sk-gsel,.mod.sk-full .sk-simform input{font-size:14px}
