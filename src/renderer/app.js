@@ -1155,7 +1155,6 @@ function skSimSum(g, c, price) {
 // 盈亏金额：带正负号、千分位、两位小数
 const skMoney = v => (v > 0 ? '+' : v < 0 ? '-' : '') + Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const skQty = q => +q.toFixed(6) + '';
-const SK_CUR = { cn: '¥', hk: 'HK$', us: '$', crypto: 'USDT ' };   // 各市场的币种，分组总盈亏按币种分开加
 
 // 旧版「行情」模块的自选（config.watch：币安交易对 + 新浪美股代码 gb_xxx）迁移过来
 function skMigrate() {
@@ -1275,7 +1274,7 @@ function mountStocks(body) {
     const keep = $('.sk-list', fMain) ? $('.sk-list', fMain).scrollTop : 0;
     const keepTabs = $('.sk-groups', fMain) ? $('.sk-groups', fMain).scrollLeft : 0;
     fMain.innerHTML = `
-      <div class="sk-head"><span class="time">${esc(lastTime)}</span><span class="sim-tot"></span><span class="add" title="添加股票 / 币">＋</span></div>
+      <div class="sk-head"><span class="time">${esc(lastTime)}</span><span class="add" title="添加股票 / 币">＋</span></div>
       <div class="sk-groups">${[SK_ALL, ...skGroups()].map(n => `<i data-g="${esc(n)}"${n === g ? ' class="on"' : ''}${n !== SK_ALL && n !== SK_DEF_G ? ' title="双击改名"' : ''}>${esc(n)}${
         n !== SK_ALL && n !== SK_DEF_G ? '<b class="x" title="删除分组（股票不删，没有别的分组的回到「默认」）">✕</b>' : ''}</i>`).join('')}<i class="new" title="新建分组">＋</i></div>
       <div class="sk-lwrap"><div class="sk-list"></div></div>`;
@@ -1334,12 +1333,11 @@ function mountStocks(body) {
   };
   const renderList = (box = $('.sk-list', fMain)) => {
     const g = curG(), list = g === SK_ALL ? config.stockWatch : config.stockWatch.filter(it => skGrps(it).includes(g));
-    // 标题栏：这个分组里所有模拟仓的总盈亏，不同币种分开写
-    const tot = {};
-    list.forEach(it => { const q = quotes.get(it.c), sum = skSimSum(g, it.c, q && q.price); if (sum && sum.pnl != null) tot[it.m] = (tot[it.m] || 0) + sum.pnl; });
-    const tEl = $('.sk-head .sim-tot', fMain);
-    if (tEl) tEl.innerHTML = Object.keys(tot).length ? '总盈亏 ' + Object.entries(tot).map(([m, v]) => `<b class="${skCls(v)}">${SK_CUR[m]}${skMoney(v)}</b>`).join(' ') : '';
-    box.innerHTML = list.length ? list.map(it => {
+    // 列表最上面：这个分组所有模拟仓的总买入、总盈亏（不分币种，直接按数字加）。跟着列表一起转
+    let buy = 0, pnl = 0, has = false;
+    list.forEach(it => { const q = quotes.get(it.c), sum = skSimSum(g, it.c, q && q.price); if (sum) { has = true; buy += sum.amt; pnl += sum.pnl || 0; } });
+    const head = has ? `<div class="sk-simtot"><span>总买入 <b>${skMoney(buy).replace(/^\+/, '')}</b></span><span>总盈亏 <b class="${skCls(pnl)}">${skMoney(pnl)}${buy ? `（${skPct(pnl / buy * 100)}）` : ''}</b></span></div>` : '';
+    box.innerHTML = head + (list.length ? list.map(it => {
         const q = quotes.get(it.c), sum = skSimSum(g, it.c, q && q.price);
         return `<div class="sk-row" data-c="${esc(it.c)}">
           <div class="nm"><b>${esc((q && q.name) || it.n || skCode(it))}</b><small><i class="mk mk-${it.m}">${SK_MKT[it.m]}</i>${esc(skCode(it))}${
@@ -1347,7 +1345,7 @@ function mountStocks(body) {
           <div class="p">${q ? skPrice(it.m, q.price) : '--'}${q && q.ext ? `<small class="ext" title="${esc(q.ext.time)}">${q.ext.label} <span class="${skCls(q.ext.pct)}">${skPrice(it.m, q.ext.price)} ${skPct(q.ext.pct)}</span></small>` : ''}</div>
           <div class="chg ${q ? skCls(q.pct) : 'flat'}">${q ? skPct(q.pct) : '--'}</div>
           <div class="del" title="${g === SK_ALL ? '从自选移除' : '移出「' + esc(g) + '」（不在别的分组里就从自选移除）'}">✕</div></div>`;
-      }).join('') : `<div class="empty">${g === SK_ALL ? '还没有添加，点右上角 ＋ 添加' : '这个分组还没有股票：点右上角 ＋ 添加时选这个分组，或在股票详情里改分组'}</div>`;
+      }).join('') : `<div class="empty">${g === SK_ALL ? '还没有添加，点右上角 ＋ 添加' : '这个分组还没有股票：点右上角 ＋ 添加时选这个分组，或在股票详情里改分组'}</div>`);
     box.querySelectorAll('.sk-row').forEach(r => r.onclick = e => {
       const it = config.stockWatch.find(x => x.c === r.dataset.c);
       if (!it) return;
@@ -1493,8 +1491,9 @@ function mountStocks(body) {
    * 记录按当前分组存（skSimG[分组][代码]），换个分组进来是另一套；不跟自选绑：没加自选的也能先记 */
   const renderSim = () => {
     const it = cur, g = curG(), q = quotes.get(it.c), price = q && q.price, list = skSims(g, it.c);
-    const sum = skSimSum(g, it.c, price), cs = SK_CUR[it.m];
-    $('.chips', fDet).innerHTML = list.length ? (sum.pnl == null ? '' : `<span class="tot" title="共 ${skQty(sum.qty)} 股，成本 ${skPrice(it.m, sum.cost)}，投入 ${cs}${sum.amt.toFixed(2)}">总盈亏 <b class="${skCls(sum.pnl)}">${cs}${skMoney(sum.pnl)}（${skPct(sum.pct)}）</b></span>`)
+    const sum = skSimSum(g, it.c, price);
+    $('.chips', fDet).innerHTML = list.length ? `<span class="tot" title="共 ${skQty(sum.qty)} 股，成本 ${skPrice(it.m, sum.cost)}">总买入 <b>${skMoney(sum.amt).replace(/^\+/, '')}</b>${
+      sum.pnl == null ? '' : ` · 总盈亏 <b class="${skCls(sum.pnl)}">${skMoney(sum.pnl)}（${skPct(sum.pct)}）</b>`}</span>`
       + list.map(r => `<span class="rec" data-id="${r.id}">买入 ${skPrice(it.m, r.p)} × ${skQty(skQ(r))} 股${
         price == null ? '' : ` <b class="${skCls(price - r.p)}">${skMoney((price - r.p) * skQ(r))}</b>`}<i class="x" title="删除这笔">✕</i></span>`).join('')
       : `<span class="tip">「${esc(g)}」里的模拟买入：填买入价和股数，K 线上画一条虚线</span>`;
