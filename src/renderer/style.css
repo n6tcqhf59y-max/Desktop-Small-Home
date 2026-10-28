@@ -964,21 +964,21 @@ body.tg-dragging,body.tg-dragging *{cursor:grabbing!important;user-select:none!i
 .tg-strip .tg-cb.on{background:#4f7a3a;border-color:#4f7a3a}
 .tg-strip .tg-main{font-size:15.5px;cursor:default}
 .tg-strip .tg-img{max-width:90px;max-height:54px}
-/* ===== 点开一条：卡片里盖住列表的那一层（left/right/top/bottom 由 JS 定，模块本身的拉高 / 加宽走 .mod.sk-resize）===== */
-.tg-card>.tg-sheet,[data-theme="tag"] .tg-card>.tg-sheet{position:absolute;z-index:5;display:flex;flex-direction:column;box-sizing:border-box;overflow:hidden;border-radius:6px;
-  color:var(--ink);text-shadow:none;
-  background:
-    repeating-linear-gradient(112deg,rgba(255,255,255,.05) 0 2px,transparent 2px 6px),
-    repeating-linear-gradient(23deg,rgba(80,50,20,.035) 0 1px,transparent 1px 5px),
-    linear-gradient(180deg,#f0dcb4,#e6c999);
-  box-shadow:0 6px 18px rgba(0,0,0,.22),0 1px 2px rgba(0,0,0,.2)}
-.tg-sheet.anim{transition:top .3s cubic-bezier(.3,.8,.3,1),bottom .3s cubic-bezier(.3,.8,.3,1),opacity .3s}
-.tg-sheet .tg-main.editing{flex:1 1 auto;min-height:0;margin:0;padding:12px 16px;overflow-y:auto;background:none;box-shadow:none;border-radius:0;
-  font-size:16.5px;line-height:1.75;cursor:text}
-.tg-sheet .tg-main::-webkit-scrollbar{width:6px}
-.tg-sheet .tg-main::-webkit-scrollbar-thumb{background:rgba(90,62,30,.3);border-radius:3px}
-.tg-sheet .tg-img{max-width:260px;max-height:180px}
-.tg-sheet .tg-img.big{max-width:100%;max-height:none}
+/* ===== 点开一条：这一行原地拉开（.tg-body.solo），别的行和输入框收起让位，模块本身的拉高 / 加宽走 .mod.sk-resize ===== */
+.tg-fx{overflow:hidden;transition:max-height .32s cubic-bezier(.3,.8,.3,1),opacity .26s,padding .32s cubic-bezier(.3,.8,.3,1),margin .32s cubic-bezier(.3,.8,.3,1)!important}
+.tg-fx.tg-away{max-height:0!important;opacity:0;padding-top:0!important;padding-bottom:0!important;margin-top:0!important;margin-bottom:0!important;pointer-events:none}
+.tg-body.solo{display:flex;flex-direction:column;overflow:hidden}
+.tg-body.solo>.tg-row.open{flex:1 1 auto;min-height:0;background:none}
+.tg-body.solo>.tg-row.open::before{opacity:0}
+.tg-body.solo .tg-row.open .tg-main.editing{align-self:stretch;min-height:0;overflow-y:auto;background:none;box-shadow:none;padding:0 4px 0 0;margin:0;border-radius:0;line-height:1.7}
+.tg-body.solo .tg-main::-webkit-scrollbar{width:5px}
+.tg-body.solo .tg-main::-webkit-scrollbar-thumb{background:rgba(90,62,30,.3);border-radius:3px}
+.tg-body.solo .tg-img{max-width:260px;max-height:180px}
+.tg-body.solo .tg-img.big{max-width:100%;max-height:none}
+/* 返回键：跟股票详情页一样在左上角，平时不占位 */
+.tg-back{display:none;font-size:24px;line-height:1;padding:0 6px 3px 0;cursor:pointer;color:var(--mute)}
+.tg-back:hover{color:var(--ink)}
+.tg-card.solo .tg-back{display:inline-block}
 /* 已完成标题：接住撕下来的纸条时跳一下 */
 .tg-sec.bump{animation:tgBump .36s cubic-bezier(.2,1.4,.4,1)}
 @keyframes tgBump{0%{transform:scale(1)}40%{transform:scale(1.08)}100%{transform:scale(1)}}

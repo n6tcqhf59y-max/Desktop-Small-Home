@@ -2668,11 +2668,13 @@ function mountTags(body) {
   body.innerHTML = `<div class="tg-wrap">
     <svg class="tg-string" viewBox="0 0 120 90" preserveAspectRatio="none"><path d="M112 66 C 92 62, 70 70, 52 52 S 22 10, 2 4"/><path class="tw" d="M112 66 C 92 62, 70 70, 52 52 S 22 10, 2 4"/></svg>
     <div class="tg-card"><i class="tg-hole"></i>
-      <div class="sk-head"><span class="title">标签</span><span class="time tg-n"></span></div>
+      <div class="sk-head"><span class="back tg-back" title="返回（Esc）">‹</span><span class="title">标签</span><span class="time tg-n"></span></div>
       <div class="tg-add"><div class="tg-input empty" contenteditable="true" spellcheck="false" data-ph="写一条，回车添加 · 可粘贴截图"></div></div>
       <div class="tg-body"></div>
     </div></div>`;
   const list = $('.tg-body', body), input = $('.tg-input', body), addWrap = $('.tg-add', body);
+  // 返回键：展开一条时才露出来（按下那一刻 pointerdown 已经算点到外面、存了收起，这里兜个底）
+  $('.tg-back', body).onclick = () => { if (solo) solo.close(true); };
   body.dataset.theme = 'tag';
 
   /* ---------- 列表 ---------- */
@@ -2732,7 +2734,7 @@ function mountTags(body) {
     const clamped = () => main.classList.contains('clip') && main.scrollHeight > main.clientHeight + 1;
     main.onclick = () => {
       if (Date.now() - dragEndedAt < 250) return;
-      openSheet(it, isDone, row);
+      openSolo(it, isDone, row, main);
     };
     row.append(cb, main);
     row.oncontextmenu = e => {
@@ -3016,44 +3018,47 @@ function mountTags(body) {
     }
   };
 
-  /* ---------- 点开一条：整个模块展开看全文 / 编辑 ----------
-   * 跟股票 / 经济数据的详情页一个路数，展开的是整个模块，不是只在卡片里拉一块：
-   *   ① 这一条往下长到卡片底，把下面的标签盖住（.tg-sheet，卡片里的绝对定位层，左右下跟卡片走）
-   *   ② 模块拉高到 440（放不下就往上挪，最多屏高），同时这层往上盖到标题下面
+  /* ---------- 点开一条：就从这一条原地拉开，整个模块跟着展开看全文 / 编辑 ----------
+   * 不另盖新的一层：就是列表里这一行自己变大，别的东西收起让位（跟股票 / 经济数据详情页同一套模块拉伸）：
+   *   ① 这一条的字展开，它下面的标签收起淡掉，这一条顺势往下长满列表
+   *   ② 模块拉高到 440（放不下就往上挪，最多屏高），上面的标签和输入框收起，这一条顶到标题下面
    *   ③ 模块往空间大的一侧加宽到 高 × 1.6（最多屏宽 60%）
-   * 每步 SH_STEP。只改元素样式，不动保存的布局；收起倒着来：先收窄 → 缩矮、这层缩回那一行 → 撤掉。
-   * 进编辑态直接存了还原，免得拖动 / 缩放按展开后的尺寸算布局 */
+   * 每步 SH_STEP。只改元素样式，不动保存的布局；收起倒着来。进编辑态直接存了还原 */
   const SH_STEP = 320, modEl = body.parentNode;
-  let sheet = null;
-  const openSheet = (it, isDone, row) => {
-    const p = config.layout && config.layout.tags;
-    if (sheet || !p || document.body.classList.contains('edit')) return;
-    const card = $('.tg-card', body), head = $('.sk-head', card);
-    const cr = card.getBoundingClientRect(), lr = list.getBoundingClientRect(), rr = row.getBoundingClientRect();
-    const rowTop = () => Math.max(row.getBoundingClientRect().top, list.getBoundingClientRect().top) - card.getBoundingClientRect().top;
-    const rowBot = () => {
-      const c = card.getBoundingClientRect();
-      return c.bottom - Math.min(row.getBoundingClientRect().bottom, list.getBoundingClientRect().bottom);
-    };
-
-    const el = document.createElement('div');
-    el.className = 'tg-sheet';
-    const main = document.createElement('div');
-    main.className = 'tg-main editing' + (isDone ? ' done' : '');
-    main.spellcheck = false;
-    paint(main, it.parts);
-    el.appendChild(main);
-    const padB = cr.bottom - lr.bottom;
-    Object.assign(el.style, { left: lr.left - cr.left + 'px', right: cr.right - lr.right + 'px', top: rowTop() + 'px', bottom: rowBot() + 'px' });
-    card.appendChild(el);
+  let solo = null;
+  // 收起：max-height 先钉成当前高度，下一帧再过渡到 0；放回 = 去掉 tg-away，回到钉的高度
+  const collapse = el => { el.style.maxHeight = el.offsetHeight + 'px'; el.classList.add('tg-fx'); void el.offsetHeight; el.classList.add('tg-away'); };
+  const uncollapse = el => el.classList.remove('tg-away');
+  const animMax = (el, from, to) => {
+    Object.assign(el.style, { maxHeight: from + 'px', overflow: 'hidden', transition: 'none' });
     void el.offsetHeight;
-    el.classList.add('anim');
-
+    Object.assign(el.style, { transition: `max-height ${SH_STEP}ms cubic-bezier(.3,.8,.3,1)`, maxHeight: to + 'px' });
+  };
+  const openSolo = (it, isDone, row, main) => {
+    const p = config.layout && config.layout.tags;
+    if (solo || !p || document.body.classList.contains('edit')) return;
+    const card = $('.tg-card', body), kids = [...list.children], at = kids.indexOf(row);
+    const above = kids.slice(0, at), below = kids.slice(at + 1);
     const timers = [];
     const later = (fn, ms) => timers.push(setTimeout(fn, ms));
     const resizing = on => modEl.classList.toggle('sk-resize', on);
-    // ① 往下盖住
-    el.style.bottom = padB + 'px';
+
+    // ① 字展开、下面的收起，这一条长满列表
+    const h0 = main.offsetHeight;
+    main.classList.remove('clip');
+    const h1 = main.scrollHeight;
+    animMax(main, h0, h1);
+    later(() => Object.assign(main.style, { maxHeight: '', overflow: '', transition: '' }), SH_STEP);
+    below.forEach(collapse);
+    list.classList.add('solo');
+    card.classList.add('solo');   // 标题左边露出返回键
+    row.classList.add('open');
+    main.classList.add('editing');
+    main.contentEditable = 'true';
+    main.focus();
+    const sel = getSelection(), rg = document.createRange();
+    rg.selectNodeContents(main); rg.collapse(false); sel.removeAllRanges(); sel.addRange(rg);
+
     // ② 拉高 ③ 加宽
     const W = innerWidth, H = innerHeight;
     const x = p.x / 100 * W, y = p.y / 100 * H, w = p.w / 100 * W, h = p.h / 100 * H;
@@ -3062,7 +3067,7 @@ function mountTags(body) {
     modEl.style.zIndex = 20;
     let t = SH_STEP;
     later(() => {
-      el.style.top = head.offsetTop + head.offsetHeight + 4 + 'px';
+      above.forEach(collapse); collapse(addWrap);
       if (tall) { resizing(true); Object.assign(modEl.style, { top: clamp(y, 8, H - nh - 8) / H * 100 + '%', height: nh / H * 100 + '%' }); }
     }, t);
     t += SH_STEP;
@@ -3073,57 +3078,60 @@ function mountTags(body) {
     }
     later(() => resizing(false), t);
 
-    main.contentEditable = 'true';
-    main.focus();
-    const sel = getSelection(), rg = document.createRange();
-    rg.selectNodeContents(main); rg.collapse(false); sel.removeAllRanges(); sel.addRange(rg);
-
     let closing = false;
     const close = (keep, instant) => {
       if (closing) return;
       closing = true;
       timers.forEach(clearTimeout); timers.length = 0;
-      main.removeEventListener('keydown', onKey); main.removeEventListener('paste', paste); main.removeEventListener('blur', onBlur);
+      main.removeEventListener('keydown', onKey); main.removeEventListener('paste', paste);
       document.removeEventListener('pointerdown', outside, true);
       editMo.disconnect();
       main.contentEditable = 'false';
       const parts = keep ? serialize(main) : null;
       const arr = data()[isDone ? 'done' : 'active'];
-      let changed = false;
-      if (parts && !parts.length) { const i = arr.findIndex(x => x.id === it.id); if (i >= 0) { arr.splice(i, 1); changed = true; } }   // 清空 = 删除
-      else if (parts && JSON.stringify(parts) !== JSON.stringify(it.parts)) { it.parts = parts; changed = true; }
-      if (changed) save();
-      const done = () => { el.remove(); resizing(false); modEl.style.zIndex = ''; sheet = null; if (changed && alive) render(); };
+      if (parts && !parts.length) { const i = arr.findIndex(x => x.id === it.id); if (i >= 0) { arr.splice(i, 1); save(); } }   // 清空 = 删除
+      else if (parts && JSON.stringify(parts) !== JSON.stringify(it.parts)) { it.parts = parts; save(); }
+      const done = () => {
+        list.classList.remove('solo');
+        card.classList.remove('solo');
+        addWrap.classList.remove('tg-fx', 'tg-away'); addWrap.style.maxHeight = '';
+        resizing(false); modEl.style.zIndex = ''; solo = null;
+        if (alive) render();
+      };
       if (instant) { place(modEl, p); return done(); }
       const st = modEl.style;
       let t = 0;
       if (wide) { resizing(true); Object.assign(st, { left: p.x + '%', width: p.w + '%' }); t += SH_STEP; }
       later(() => {
         resizing(true); Object.assign(st, { top: p.y + '%', height: p.h + '%' });
-        // 缩回那一行：卡片高度还在变，按还原后的卡片高度算这一行离底边多远
-        const ch = p.h / 100 * innerHeight, c = card.getBoundingClientRect(), top = rowTop();
-        const rowH = Math.min(row.getBoundingClientRect().bottom, list.getBoundingClientRect().bottom) - c.top - top;
-        Object.assign(el.style, { top: top + 'px', bottom: Math.max(0, ch - top - Math.max(8, rowH)) + 'px', opacity: 0 });
+        above.forEach(uncollapse); uncollapse(addWrap);
+      }, t);
+      t += SH_STEP;
+      later(() => {
+        // 这一条缩回 3 行，下面的放回来
+        const a = main.offsetHeight;
+        row.classList.remove('open'); main.classList.remove('editing');
+        main.classList.add('clip'); const b = main.offsetHeight; main.classList.remove('clip');
+        animMax(main, a, b);
+        below.forEach(uncollapse);
       }, t);
       t += SH_STEP;
       later(done, t);
     };
     const onKey = e => {
       if (e.key === 'Enter' && e.ctrlKey) { e.preventDefault(); newline(main); }
-      else if (e.key === 'Enter') { e.preventDefault(); close(true); }   // 直接存，别靠 blur：窗口没拿到系统焦点时 blur() 不发事件
+      else if (e.key === 'Enter') { e.preventDefault(); close(true); }
       else if (e.key === 'Escape') { e.preventDefault(); close(false); }
       e.stopPropagation();
     };
     const paste = e => onPaste(main, e);
-    // 切到别的窗口也会 blur，那时不收（回来接着写）；真点到别处由下面的 pointerdown 收
-    const onBlur = () => { if (document.hasFocus()) close(true); };
-    const outside = e => { if (!el.contains(e.target)) close(true); };
+    // 点到这一条外面 = 存了收起（切到别的窗口不收，回来接着写）
+    const outside = e => { if (!row.contains(e.target)) close(true); };
     const editMo = new MutationObserver(() => { if (document.body.classList.contains('edit')) close(true, true); });
     editMo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
-    main.addEventListener('keydown', onKey); main.addEventListener('paste', paste); main.addEventListener('blur', onBlur);
+    main.addEventListener('keydown', onKey); main.addEventListener('paste', paste);
     document.addEventListener('pointerdown', outside, true);
-    main.addEventListener('click', e => { if (e.target.classList.contains('tg-img')) e.target.classList.toggle('big'); });
-    sheet = { close };
+    solo = { close };
   };
 
   /* ---------- 顶部输入框 ---------- */
@@ -3157,7 +3165,7 @@ function mountTags(body) {
   render();
   const purgeTimer = setInterval(() => { if (purge()) { save(); render(); } }, 3600e3);
   return () => {
-    if (sheet) sheet.close(true, true);
+    if (solo) solo.close(true, true);
     alive = false; clearInterval(purgeTimer); cancelPress();
     document.querySelectorAll('.tg-strip').forEach(el => el.remove());
     removeEventListener('pointermove', onMove); removeEventListener('pointerup', onUp); removeEventListener('blur', onBlurWin);
