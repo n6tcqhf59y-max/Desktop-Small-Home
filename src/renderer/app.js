@@ -1333,11 +1333,11 @@ function mountStocks(body) {
   };
   const renderList = (box = $('.sk-list', fMain)) => {
     const g = curG(), list = g === SK_ALL ? config.stockWatch : config.stockWatch.filter(it => skGrps(it).includes(g));
-    // 列表最上面：这个分组所有模拟仓的总买入、总盈亏（不分币种，直接按数字加）。跟着列表一起转
+    // 列表最后面（所有股票之后）：这个分组所有模拟仓的总买入、总盈亏（不分币种，直接按数字加）。跟着列表一起转
     let buy = 0, pnl = 0, has = false;
     list.forEach(it => { const q = quotes.get(it.c), sum = skSimSum(g, it.c, q && q.price); if (sum) { has = true; buy += sum.amt; pnl += sum.pnl || 0; } });
     const head = has ? `<div class="sk-simtot"><span>总买入 <b>${skMoney(buy).replace(/^\+/, '')}</b></span><span>总盈亏 <b class="${skCls(pnl)}">${skMoney(pnl)}${buy ? `（${skPct(pnl / buy * 100)}）` : ''}</b></span></div>` : '';
-    box.innerHTML = head + (list.length ? list.map(it => {
+    box.innerHTML = (list.length ? list.map(it => {
         const q = quotes.get(it.c), sum = skSimSum(g, it.c, q && q.price);
         return `<div class="sk-row" data-c="${esc(it.c)}">
           <div class="nm"><b>${esc((q && q.name) || it.n || skCode(it))}</b><small><i class="mk mk-${it.m}">${SK_MKT[it.m]}</i>${esc(skCode(it))}${
@@ -1345,7 +1345,7 @@ function mountStocks(body) {
           <div class="p">${q ? skPrice(it.m, q.price) : '--'}${q && q.ext ? `<small class="ext" title="${esc(q.ext.time)}">${q.ext.label} <span class="${skCls(q.ext.pct)}">${skPrice(it.m, q.ext.price)} ${skPct(q.ext.pct)}</span></small>` : ''}</div>
           <div class="chg ${q ? skCls(q.pct) : 'flat'}">${q ? skPct(q.pct) : '--'}</div>
           <div class="del" title="${g === SK_ALL ? '从自选移除' : '移出「' + esc(g) + '」（不在别的分组里就从自选移除）'}">✕</div></div>`;
-      }).join('') : `<div class="empty">${g === SK_ALL ? '还没有添加，点右上角 ＋ 添加' : '这个分组还没有股票：点右上角 ＋ 添加时选这个分组，或在股票详情里改分组'}</div>`);
+      }).join('') : `<div class="empty">${g === SK_ALL ? '还没有添加，点右上角 ＋ 添加' : '这个分组还没有股票：点右上角 ＋ 添加时选这个分组，或在股票详情里改分组'}</div>`) + head;
     box.querySelectorAll('.sk-row').forEach(r => r.onclick = e => {
       const it = config.stockWatch.find(x => x.c === r.dataset.c);
       if (!it) return;
