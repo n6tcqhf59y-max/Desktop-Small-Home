@@ -3072,7 +3072,8 @@ function mountTags(body) {
     const all = lines.every(blank);
     const out = lines.map(ln => {
       const lead = ln.match(/^[\uE000\uE001]*/)[0], rest = ln.slice(lead.length);
-      if (add) return CK_RE.test(rest) || (!all && blank(ln)) ? ln : lead + '☐ ' + rest;
+      // 「☐ 」要放在占位字符前面：放后面的话重画时行首不是 ☐，这一行会被当普通文字，画出个小一号的 ☐ 字符
+      if (add) return CK_RE.test(rest) || (!all && blank(ln)) ? ln : '☐ ' + lead + rest;
       return lead + rest.replace(CK_RE, '');
     });
     const s2 = str.slice(0, ls) + out.join('\n') + str.slice(le);
@@ -3295,6 +3296,8 @@ function mountTags(body) {
     const editMo = new MutationObserver(() => { if (document.body.classList.contains('edit')) close(true, true); });
     editMo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
     tx.addEventListener('keydown', onKey); tx.addEventListener('paste', paste);
+    // 按在方框上别让光标 / 选区跟过去（不然会选中方框本身，点了像没反应）
+    tx.addEventListener('mousedown', e => { if (e.target.classList.contains('tg-ck')) e.preventDefault(); });
     tx.addEventListener('click', e => {
       if (e.target.classList.contains('tg-img')) e.target.classList.toggle('big');
       else if (e.target.classList.contains('tg-ck')) toggleCk(e.target);   // 跟改字一样，收起时一起存
