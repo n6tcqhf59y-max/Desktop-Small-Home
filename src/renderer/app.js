@@ -1079,8 +1079,10 @@ ${a.icon} ${a.title}`).join('');
 
 /* ===================== 股票：A股 / 港股 / 美股 / 虚拟币 =====================
  * 跟天气模块一样是个立方体：正面 = 列表（不分市场）；点某一只 → 向左转到右侧面的详情（K 线）；
- * 点「＋」→ 向右转到左侧面的搜索页，搜到点一下就加进自选并转回来。
- * 自选存在 config.stockWatch = [{ m: 'cn'|'hk'|'us'|'crypto', c: 代码, n: 名字 }]。绿涨红跌 */
+ * 点「＋」→ 向右转到左侧面的搜索页：点某一行只是打开详情看看（不加），点行尾的 ＋ 才加进自选（加到搜索框下面选中的分组）。
+ * 自选存在 config.stockWatch = [{ m: 'cn'|'hk'|'us'|'crypto', c: 代码, n: 名字, g?: 分组（没有 = 默认） }]，
+ * 分组存 config.stockGroups = ['默认', ...]，当前看的分组 config.skGroup（'全部' 或某个分组）。
+ * 模拟买入 config.skSim = { 代码: [{ id, t: 买入时间戳, p: 买入价, q?: 数量 }] }，详情页 K 线上画成价位线。绿涨红跌 */
 const SK_MKT = { cn: 'A股', hk: '港股', us: '美股', crypto: '币' };
 // 详情页的周期：A股有 30 分钟 / 1 小时 K 线，港美股腾讯只给分时和日周月
 const SK_TF = {
@@ -1106,6 +1108,23 @@ const skPrice = (m, p) => p == null ? '--' : p.toLocaleString('en-US', { minimum
 const skPct = p => (p > 0 ? '+' : '') + (p || 0).toFixed(2) + '%';
 const skCls = p => p > 0 ? 'up' : p < 0 ? 'down' : 'flat';
 const skBig = v => !Number.isFinite(v) || !v ? '--' : v >= 1e8 ? (v / 1e8).toFixed(2) + '亿' : v >= 1e4 ? (v / 1e4).toFixed(2) + '万' : (+v.toFixed(2)).toString();
+
+const SK_DEF_G = '默认', SK_ALL = '全部';
+const skGroups = () => {
+  const g = config.stockGroups;
+  if (!Array.isArray(g) || g[0] !== SK_DEF_G) config.stockGroups = [SK_DEF_G, ...(Array.isArray(g) ? g.filter(x => x !== SK_DEF_G) : [])];
+  return config.stockGroups;
+};
+const skGrp = it => it.g && skGroups().includes(it.g) ? it.g : SK_DEF_G;
+const skSims = c => (config.skSim || {})[c] || [];
+// 模拟持仓汇总：成本按数量加权（有一笔没填数量就都按 1 份算，也不算盈亏金额）
+function skSimSum(c, price) {
+  const l = skSims(c);
+  if (!l.length) return null;
+  const hasQ = l.every(x => x.q > 0), w = x => hasQ ? x.q : 1;
+  const qty = l.reduce((s, x) => s + w(x), 0), cost = l.reduce((s, x) => s + x.p * w(x), 0) / qty;
+  return { cost, qty: hasQ ? qty : 0, pct: price != null ? (price - cost) / cost * 100 : null, pnl: price != null && hasQ ? (price - cost) * qty : null };
+}
 
 // 旧版「行情」模块的自选（config.watch：币安交易对 + 新浪美股代码 gb_xxx）迁移过来
 function skMigrate() {
@@ -1215,37 +1234,114 @@ function mountStocks(body) {
   const editMo = new MutationObserver(() => { if (document.body.classList.contains('edit')) { setFull(false); setWide(false); } });
   editMo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
 
-  /* ---------- 正面：一个列表，不分市场 ---------- */
-  let lastTime = '';
+  /* ---------- 正面：分组标签 + 列表 ---------- */
+  let lastTime = '', editingTab = false;
+  const curG = () => { const g = config.skGroup; return g === SK_ALL || skGroups().includes(g) ? g : SK_ALL; };
   const renderMain = () => {
-    const list = config.stockWatch;
+    if (editingTab) return;   // 正在给分组起名，15 秒刷新别把输入框冲掉
+    const g = curG();
     const keep = $('.sk-list', fMain) ? $('.sk-list', fMain).scrollTop : 0;
+    const keepTabs = $('.sk-groups', fMain) ? $('.sk-groups', fMain).scrollLeft : 0;
     fMain.innerHTML = `
       <div class="sk-head"><span class="time">${esc(lastTime)}</span><span class="add" title="添加股票 / 币">＋</span></div>
-      <div class="sk-list">${list.length ? list.map(it => {
-        const q = quotes.get(it.c);
+      <div class="sk-groups">${[SK_ALL, ...skGroups()].map(n => `<i data-g="${esc(n)}"${n === g ? ' class="on"' : ''}${n !== SK_ALL && n !== SK_DEF_G ? ' title="双击改名"' : ''}>${esc(n)}${
+        n !== SK_ALL && n !== SK_DEF_G ? '<b class="x" title="删除分组（里面的股票移到「默认」）">✕</b>' : ''}</i>`).join('')}<i class="new" title="新建分组">＋</i></div>
+      <div class="sk-list"></div>`;
+    renderList();
+    $('.sk-list', fMain).scrollTop = keep;
+    const tabs = $('.sk-groups', fMain);
+    tabs.scrollLeft = keepTabs;
+    $('.add', fMain).onclick = openSearch;
+    tabs.onwheel = e => { if (!e.deltaY) return; e.preventDefault(); tabs.scrollLeft += e.deltaY; };
+    tabs.querySelectorAll('i[data-g]').forEach(t => {
+      const n = t.dataset.g;
+      // 切分组只换列表、标签原地改高亮，不整块重绘（否则双击的第一下就把标签换掉了，双击改名触发不了）
+      t.onclick = e => {
+        if (e.target.closest('.x')) return delGroup(n);
+        if (config.skGroup === n) return;
+        config.skGroup = n; saveSoon(['skGroup']);
+        tabs.querySelectorAll('i[data-g]').forEach(x => x.classList.toggle('on', x === t));
+        $('.sk-list', fMain).scrollTop = 0;
+        renderList();
+      };
+      if (n !== SK_ALL && n !== SK_DEF_G) t.ondblclick = () => editTab(t, n);
+    });
+    $('.new', tabs).onclick = e => editTab(e.currentTarget, '');
+  };
+  const renderList = () => {
+    const g = curG(), list = g === SK_ALL ? config.stockWatch : config.stockWatch.filter(it => skGrp(it) === g);
+    const box = $('.sk-list', fMain);
+    box.innerHTML = list.length ? list.map(it => {
+        const q = quotes.get(it.c), sum = skSimSum(it.c, q && q.price);
         return `<div class="sk-row" data-c="${esc(it.c)}">
-          <div class="nm"><b>${esc((q && q.name) || it.n || skCode(it))}</b><small><i class="mk mk-${it.m}">${SK_MKT[it.m]}</i>${esc(skCode(it))}</small></div>
+          <div class="nm"><b>${esc((q && q.name) || it.n || skCode(it))}</b><small><i class="mk mk-${it.m}">${SK_MKT[it.m]}</i>${esc(skCode(it))}${
+            sum ? `<span class="sim ${sum.pct == null ? 'flat' : skCls(sum.pct)}" title="模拟持仓成本 ${skPrice(it.m, sum.cost)}">模拟 ${sum.pct == null ? '' : skPct(sum.pct)}</span>` : ''}</small></div>
           <div class="p">${q ? skPrice(it.m, q.price) : '--'}${q && q.ext ? `<small class="ext" title="${esc(q.ext.time)}">${q.ext.label} <span class="${skCls(q.ext.pct)}">${skPrice(it.m, q.ext.price)} ${skPct(q.ext.pct)}</span></small>` : ''}</div>
           <div class="chg ${q ? skCls(q.pct) : 'flat'}">${q ? skPct(q.pct) : '--'}</div>
           <div class="del" title="移除">✕</div></div>`;
-      }).join('') : '<div class="empty">还没有添加，点右上角 ＋ 添加</div>'}</div>`;
-    $('.sk-list', fMain).scrollTop = keep;
-    $('.add', fMain).onclick = openSearch;
-    fMain.querySelectorAll('.sk-row').forEach(r => r.onclick = e => {
+      }).join('') : `<div class="empty">${g === SK_ALL ? '还没有添加，点右上角 ＋ 添加' : '这个分组还没有股票：点右上角 ＋ 添加时选这个分组，或在股票详情里改分组'}</div>`;
+    box.querySelectorAll('.sk-row').forEach(r => r.onclick = e => {
       const it = config.stockWatch.find(x => x.c === r.dataset.c);
       if (!it) return;
       if (e.target.closest('.del')) {
         config.stockWatch = config.stockWatch.filter(x => x !== it); saveSoon(['stockWatch']);
-        quotes.delete(it.c); renderMain(); return;
+        quotes.delete(it.c); renderList(); return;
       }
-      openDetail(it);
+      openDetail(it, 'main');
     });
+  };
+
+  // 分组标签原地变输入框：old 为空 = 新建，否则改名。回车 / 失焦提交，Esc 取消；空名、重名、叫「全部」都算取消
+  const editTab = (el, old) => {
+    editingTab = true;
+    el.classList.add('editing');
+    el.innerHTML = `<input value="${esc(old)}" placeholder="分组名" maxlength="12">`;
+    const inp = $('input', el);
+    inp.focus(); inp.select();
+    let done = false;
+    const finish = ok => {
+      if (done) return;
+      done = true; editingTab = false;
+      const n = inp.value.trim(), gs = skGroups();
+      if (ok && n && n !== old && n !== SK_ALL && !gs.includes(n)) {
+        if (!old) config.stockGroups = [...gs, n];
+        else {
+          config.stockGroups = gs.map(x => x === old ? n : x);
+          config.stockWatch.forEach(it => { if (it.g === old) it.g = n; });
+        }
+        if (!old || config.skGroup === old) config.skGroup = n;
+        saveSoon(['stockGroups', 'stockWatch', 'skGroup']);
+      }
+      renderMain();
+    };
+    inp.onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter') finish(true); if (e.key === 'Escape') finish(false); };
+    inp.onblur = () => finish(true);
+    inp.onclick = e => e.stopPropagation();
+    inp.ondblclick = e => e.stopPropagation();
+  };
+  // 删分组：里面的股票回到「默认」，不会删股票
+  const delGroup = n => {
+    config.stockGroups = skGroups().filter(x => x !== n);
+    config.stockWatch.forEach(it => { if (it.g === n) delete it.g; });
+    if (config.skGroup === n) config.skGroup = SK_ALL;
+    saveSoon(['stockGroups', 'stockWatch', 'skGroup']);
+    renderMain();
+  };
+
+  const watchOf = it => config.stockWatch.find(x => x.c === it.c);
+  const addWatch = (q, g) => {
+    if (watchOf(q)) return;
+    config.stockWatch = [...config.stockWatch, { m: q.m, c: q.c, n: q.name || q.n || '', ...(g && g !== SK_DEF_G ? { g } : {}) }];
+    saveSoon(['stockWatch']);
+    if (q.price != null) quotes.set(q.c, q);
+    loadQuotes();
   };
 
   const loadQuotes = async () => {
     try {
-      const qs = await desk.stockQuotes(config.stockWatch.map(({ m, c }) => ({ m, c })));
+      // 从搜索页点进来、还没加自选的那只也要行情
+      const extra = view === 'detail' && cur && !watchOf(cur) ? [cur] : [];
+      const qs = await desk.stockQuotes([...config.stockWatch, ...extra].map(({ m, c }) => ({ m, c })));
       if (!alive) return;
       qs.forEach(q => quotes.set(q.c, q));
       // 名字回填（迁移来的美股没有中文名）
@@ -1257,22 +1353,37 @@ function mountStocks(body) {
     } catch { lastTime = '行情获取失败'; }
     if (!alive) return;
     if (view !== 'search') renderMain();
-    if (view === 'detail' && cur) renderDetailHead();
+    if (view === 'detail' && cur) { renderDetailHead(); renderSim(); }
   };
 
-  /* ---------- 右侧面：详情 + K 线 ---------- */
-  const openDetail = it => {
-    cur = it;
-    const tfs = SK_TF[it.m];
-    tf = tfs.some(t => t[0] === (config.skTf || {})[it.m]) ? config.skTf[it.m] : '1d';
+  /* ---------- 右侧面：详情 + K 线 ----------
+   * from：从哪进来的（'main' 列表 / 'search' 搜索页），返回时回哪。从搜索页点进来的只是看看，不加自选，
+   * 要加点模拟栏右边的「＋ 加自选」 */
+  let detailFrom = 'main';
+  const openDetail = (it, from) => {
+    detailFrom = from || 'main';
+    cur = watchOf(it) || { m: it.m, c: it.c, n: it.name || it.n || '' };
+    if (it.price != null && !quotes.has(it.c)) quotes.set(it.c, it);
+    const tfs = SK_TF[cur.m];
+    tf = tfs.some(t => t[0] === (config.skTf || {})[cur.m]) ? config.skTf[cur.m] : '1d';
     fDet.innerHTML = `
       <div class="sk-dhead"><span class="back" title="返回（Esc）">‹</span><div class="hd"></div></div>
       <div class="sk-ext"></div>
       <div class="sk-stats"></div>
+      <div class="sk-sim">
+        <div class="sk-simbar"><div class="chips"></div><span class="sk-btn sim-add" title="记一笔模拟买入，K 线上画出买入价位线">＋ 模拟买入</span><span class="grp"></span></div>
+        <div class="sk-simform" hidden>
+          <label>时间<input type="datetime-local" class="f-t"></label>
+          <label>价格<input type="number" step="any" min="0" class="f-p"></label>
+          <label>数量<input type="number" step="any" min="0" class="f-q" placeholder="可不填"></label>
+          <span class="sk-btn f-pick" title="在 K 线上点一下，取那根的时间和点到的价格">图上点选</span>
+          <span class="sk-btn pri f-ok">确定</span><span class="sk-btn f-no">取消</span>
+        </div>
+      </div>
       <div class="sk-tfs">${tfs.map(([k, n]) => `<i data-v="${k}">${n}</i>`).join('')}</div>
       <div class="sk-chart"></div>
       <span class="sk-fs" title="全屏"><svg viewBox="0 0 24 24"><g class="in"><path d="M14 3h7v7M21 3l-7 7M10 21H3v-7M3 21l7-7"/></g><g class="out"><path d="M20 10h-6V4M14 10l7-7M4 14h6v6M10 14l-7 7"/></g></svg><em>全屏</em></span>`;
-    $('.back', fDet).onclick = () => turn('main');
+    $('.back', fDet).onclick = goBack;
     $('.sk-fs', fDet).onclick = () => setFull(!full);
     if (chart) chart.destroy();
     // 拖到最左边时图表自己来要更早的历史（按当前的股票和周期）
@@ -1285,11 +1396,88 @@ function mountStocks(body) {
     });
     markTf();
     renderDetailHead();
+    bindSimForm();
+    renderSim();
+    renderGrp();
     chart.clear('加载中…');
     turn('detail');
     loadKline(false);
+    if (!quotes.has(cur.c)) setTimeout(loadQuotes, 0);   // 等 view 变成 detail 再取，才会带上这只
+  };
+  const goBack = () => {
+    if (chart) chart.pick(null);
+    turn(detailFrom);
+    if (detailFrom === 'search') refreshSearch(); else renderMain();
   };
   const markTf = () => fDet.querySelectorAll('.sk-tfs i').forEach(i => i.classList.toggle('on', i.dataset.v === tf));
+
+  /* 模拟买入栏：左边是汇总 + 每一笔（✕ 删），右边是分组下拉（已自选）或 分组 + 「加自选」（还没加）。
+   * 记录存 config.skSim[代码]，不跟自选绑：没加自选的也能先记 */
+  const renderSim = () => {
+    const it = cur, q = quotes.get(it.c), price = q && q.price, list = skSims(it.c), sum = skSimSum(it.c, price);
+    const pc = p => price == null ? '' : skPct((price - p) / p * 100);
+    const thisYear = new Date().getFullYear();
+    const md = t => { const d = new Date(t); return `${d.getFullYear() !== thisYear ? d.getFullYear() % 100 + '/' : ''}${d.getMonth() + 1}/${d.getDate()}`; };
+    const pnl = sum && sum.pnl != null ? ` · ${sum.pnl >= 0 ? '+' : '-'}${Math.abs(sum.pnl) < 0.005 ? '0' : skBig(Math.abs(sum.pnl))}` : '';
+    $('.chips', fDet).innerHTML = sum ? `<span class="sum ${sum.pct == null ? 'flat' : skCls(sum.pct)}" title="模拟持仓：成本 ${skPrice(it.m, sum.cost)}${sum.qty ? '，共 ' + sum.qty : ''}">成本 ${skPrice(it.m, sum.cost)}${sum.pct == null ? '' : ' · ' + skPct(sum.pct)}${pnl}</span>`
+      + list.map(r => `<span class="rec" data-id="${r.id}" title="${esc(new Date(r.t).toLocaleString())} 买入 ${skPrice(it.m, r.p)}${r.q ? ' × ' + r.q : ''}">${md(r.t)} ${skPrice(it.m, r.p)}${r.q ? '×' + r.q : ''} <b class="${price == null ? '' : skCls(price - r.p)}">${pc(r.p)}</b><i class="x" title="删除这笔">✕</i></span>`).join('')
+      : '<span class="tip">模拟线：记一笔买入，K 线上画出买入价位</span>';
+    fDet.querySelectorAll('.chips .rec .x').forEach(x => x.onclick = () => {
+      const id = +x.parentNode.dataset.id;
+      const rest = skSims(it.c).filter(r => r.id !== id);
+      config.skSim = { ...(config.skSim || {}) };
+      if (rest.length) config.skSim[it.c] = rest; else delete config.skSim[it.c];
+      saveSoon(['skSim']); renderSim();
+    });
+    if (chart) chart.setMarks(list);
+  };
+  const renderGrp = () => {
+    const w = watchOf(cur), box = $('.grp', fDet);
+    const opts = sel => skGroups().map(n => `<option${n === sel ? ' selected' : ''}>${esc(n)}</option>`).join('');
+    box.innerHTML = w ? `<select class="sk-gsel" title="所在分组">${opts(skGrp(w))}</select>`
+      : `<select class="sk-gsel" title="加到哪个分组">${opts(SK_DEF_G)}</select><span class="sk-btn pri add-w">＋ 加自选</span>`;
+    const sel = $('select', box);
+    if (w) sel.onchange = () => {
+      if (sel.value === SK_DEF_G) delete w.g; else w.g = sel.value;
+      saveSoon(['stockWatch']);
+    };
+    else $('.add-w', box).onclick = () => { addWatch(cur, sel.value); cur = watchOf(cur) || cur; renderGrp(); };
+  };
+  const bindSimForm = () => {
+    const form = $('.sk-simform', fDet), add = $('.sim-add', fDet), pick = $('.f-pick', fDet);
+    const fT = $('.f-t', form), fP = $('.f-p', form), fQ = $('.f-q', form);
+    const pad = n => String(n).padStart(2, '0');
+    const local = t => { const d = new Date(t); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+    const fix = p => +p.toFixed(skDec(cur.m, Math.abs(p)));
+    const close = () => { form.hidden = true; add.hidden = false; chart.pick(null); pick.classList.remove('on'); };
+    add.onclick = () => {
+      const q = quotes.get(cur.c);
+      fT.value = local(Date.now());
+      fP.value = q && q.price != null ? fix(q.price) : '';
+      fQ.value = '';
+      form.hidden = false; add.hidden = true;
+      fP.focus(); fP.select();
+    };
+    pick.onclick = () => {
+      if (pick.classList.toggle('on')) chart.pick(({ t, p }) => { pick.classList.remove('on'); fT.value = local(t); fP.value = fix(p); fP.focus(); });
+      else chart.pick(null);
+    };
+    $('.f-no', form).onclick = close;
+    $('.f-ok', form).onclick = () => {
+      const t = new Date(fT.value).getTime(), p = +fP.value, q = +fQ.value;
+      if (!Number.isFinite(t)) return fT.focus();
+      if (!(p > 0)) return fP.focus();
+      const rec = { id: Date.now(), t, p, ...(q > 0 ? { q } : {}) };
+      config.skSim = { ...(config.skSim || {}), [cur.c]: [...skSims(cur.c), rec].sort((a, b) => a.t - b.t) };
+      saveSoon(['skSim']);
+      close(); renderSim();
+    };
+    form.onkeydown = e => {
+      e.stopPropagation();   // Esc 只关表单，不退出详情
+      if (e.key === 'Enter') $('.f-ok', form).click();
+      if (e.key === 'Escape') close();
+    };
+  };
 
   const renderDetailHead = () => {
     const it = cur, q = quotes.get(it.c), cr = it.m === 'crypto';
@@ -1328,45 +1516,50 @@ function mountStocks(body) {
       if (!alive || my !== kseq || cur !== it || tf !== t) return;
       const q = quotes.get(it.c), last = d.bars[d.bars.length - 1];
       const p = last ? last.c : q ? q.price : 1;
-      chart.set(d, { dec: skDec(it.m, p), prev: q && q.prev, session: SK_SESSION[it.m], volUnit: it.m === 'cn' ? '手' : '',
+      chart.set(d, { dec: skDec(it.m, p), prev: q && q.prev, session: SK_SESSION[it.m], volUnit: it.m === 'cn' ? '手' : '', barEnd: it.m !== 'crypto',
         empty: t === 'min' ? '今天还没有分时数据（未开盘 / 休市）' : '暂无数据' }, keepView);
     } catch (e) {
       if (alive && my === kseq && !keepView) chart.clear('K 线获取失败：' + String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
     }
   };
 
-  /* ---------- 左侧面：搜索添加 ---------- */
+  /* ---------- 左侧面：搜索添加 ----------
+   * 点行 = 打开详情看看（返回回到这里），点行尾 ＋ = 加进自选，加到「加到」那排选中的分组（每次打开默认是「默认」），加完留在本页可以接着加 */
+  let refreshSearch = () => {};
   const openSearch = () => {
+    let addG = SK_DEF_G;
     fSearch.innerHTML = `
       <div class="sk-shead"><span class="back">‹ 返回</span><span class="title">添加</span><span></span></div>
       <div class="wx-search"><span class="ic">🔍</span><input placeholder="名称 / 代码 / 拼音，如 茅台、00700、AAPL、BTC"></div>
+      <div class="sk-to"></div>
       <div class="sk-results"></div>`;
     $('.back', fSearch).onclick = () => { turn('main'); renderMain(); };
-    const inp = $('input', fSearch), res = $('.sk-results', fSearch);
-    let found = [];
+    const inp = $('input', fSearch), res = $('.sk-results', fSearch), to = $('.sk-to', fSearch);
+    const renderTo = () => {
+      to.innerHTML = '<span>加到</span>' + skGroups().map(n => `<i data-g="${esc(n)}"${n === addG ? ' class="on"' : ''}>${esc(n)}</i>`).join('');
+      to.querySelectorAll('i').forEach(i => i.onclick = () => { addG = i.dataset.g; renderTo(); });
+    };
+    renderTo();
+    to.onwheel = e => { if (!e.deltaY) return; e.preventDefault(); to.scrollLeft += e.deltaY; };
+    let found = [], foundTitle = '';
     const has = it => config.stockWatch.some(x => x.c === it.c);
     const show = (list, title) => {
-      found = list;
+      found = list; foundTitle = title;
       res.innerHTML = (title ? `<div class="hint">${title}</div>` : '') + list.map((q, k) => `
         <div class="sk-res ${has(q) ? 'added' : ''}" data-k="${k}">
           <div class="nm"><b>${esc(q.name || q.n || skCode(q))}</b><small><i class="mk mk-${q.m}">${SK_MKT[q.m]}</i>${esc(skCode(q))}</small></div>
           ${q.price != null ? `<div class="p">${skPrice(q.m, q.price)}</div><div class="chg ${skCls(q.pct)}">${skPct(q.pct)}</div>` : '<div></div><div></div>'}
-          <div class="st">${has(q) ? '✓' : '＋'}</div></div>`).join('');
-      res.querySelectorAll('.sk-res').forEach(r => r.onclick = () => {
+          <div class="st" title="${has(q) ? '已在自选' : '加进自选'}">${has(q) ? '✓' : '＋'}</div></div>`).join('');
+      res.querySelectorAll('.sk-res').forEach(r => r.onclick = e => {
         const q = found[+r.dataset.k];
-        if (!has(q)) {
-          config.stockWatch = [...config.stockWatch, { m: q.m, c: q.c, n: q.name || q.n || '' }];
-          saveSoon(['stockWatch']);
-          if (q.price != null) quotes.set(q.c, q);
-          loadQuotes();
-        }
-        turn('main');
-        renderMain();
-        // 新加的那一行滚到可见处并闪一下
-        const el = [...fMain.querySelectorAll('.sk-row')].find(x => x.dataset.c === q.c);
-        if (el) { el.scrollIntoView({ block: 'nearest' }); el.classList.add('fresh'); }
+        if (!e.target.closest('.st')) return openDetail(q, 'search');
+        if (has(q)) return;
+        addWatch(q, addG);
+        r.classList.add('added', 'fresh');
+        const st = $('.st', r); st.textContent = '✓'; st.title = '已加到「' + addG + '」';
       });
     };
+    refreshSearch = () => { renderTo(); if (res.querySelector('.sk-res')) show(found, foundTitle); };
     show(SK_PICKS, '常用');
     let timer = null, qn = 0;
     inp.oninput = () => {
@@ -1385,18 +1578,20 @@ function mountStocks(body) {
     };
     inp.onkeydown = e => {
       if (e.key === 'Escape') { turn('main'); renderMain(); }
-      if (e.key === 'Enter') { const first = res.querySelector('.sk-res'); if (first) first.click(); }
+      // 回车 = 打开第一条的详情（跟点行一样只看不加）
+      if (e.key === 'Enter' && found.length && res.querySelector('.sk-res')) openDetail(found[0], 'search');
     };
     turn('search');
     setTimeout(() => inp.focus(), 450);   // 等转到一半再聚焦
   };
 
-  // Esc 从详情页返回
-  const onKey = e => { if (e.key === 'Escape' && view === 'detail' && !document.body.classList.contains('edit')) full ? setFull(false) : turn('main'); };
+  // Esc 从详情页返回（来自搜索页就回搜索页）
+  const onKey = e => { if (e.key === 'Escape' && view === 'detail' && !document.body.classList.contains('edit')) full ? setFull(false) : goBack(); };
   addEventListener('keydown', onKey);
 
   renderMain();
-  cubeWheel(body, () => view === 'main' ? $('.sk-list', fMain) : view === 'search' ? $('.sk-results', fSearch) : null);
+  // 分组标签那排自己横向滚，这里不管
+  cubeWheel(body, e => e.target.closest('.sk-groups, .sk-to') ? null : view === 'main' ? $('.sk-list', fMain) : view === 'search' ? $('.sk-results', fSearch) : null);
   loadQuotes();
   // 列表 15 秒刷新；详情页的 K 线：分钟级 15 秒一次，日线以上 60 秒一次
   let tick = 0;
