@@ -3009,20 +3009,25 @@ function mountTags(body) {
     }
   };
 
-  /* ---------- 点开一条：展开成大纸看全文 / 编辑 ----------
-   * 大纸（.tg-sheet）挂在 document.body 上（卡片有 mask，里面的东西出不了卡片边），从那一行的位置长出来：
-   *   ① 往下长到列表底，把下面的标签盖住（这一行太靠底就往上借，至少 SH_MIN 高）
-   *   ② 往空间大的那一侧拉宽成横的长方形，内容还放不下就再长高（不出屏幕，再多就在纸里滚）
-   * 收起时倒着来：先收窄，再缩回那一行。纸里就是可编辑的正文，点进去就能改 */
-  const SH_MIN = 180, SH_M = 12;
+  /* ---------- 点开一条：整个模块展开看全文 / 编辑 ----------
+   * 跟股票 / 经济数据的详情页一个路数，展开的是整个模块，不是只在卡片里拉一块：
+   *   ① 这一条往下长到卡片底，把下面的标签盖住（.tg-sheet，卡片里的绝对定位层，左右下跟卡片走）
+   *   ② 模块拉高到 440（放不下就往上挪，最多屏高），同时这层往上盖到标题下面
+   *   ③ 模块往空间大的一侧加宽到 高 × 1.6（最多屏宽 60%）
+   * 每步 SH_STEP。只改元素样式，不动保存的布局；收起倒着来：先收窄 → 缩矮、这层缩回那一行 → 撤掉。
+   * 进编辑态直接存了还原，免得拖动 / 缩放按展开后的尺寸算布局 */
+  const SH_STEP = 320, modEl = body.parentNode;
   let sheet = null;
-  const rectKf = (r, extra) => ({ left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px', ...extra });
   const openSheet = (it, isDone, row) => {
-    if (sheet) return;
-    const lr = list.getBoundingClientRect(), rr = row.getBoundingClientRect(), vw = innerWidth, vh = innerHeight;
-    const r0 = { left: rr.left, top: Math.max(rr.top, lr.top), width: rr.width, height: Math.min(rr.bottom, lr.bottom) - Math.max(rr.top, lr.top) };
-    const top1 = Math.max(lr.top, Math.min(r0.top, lr.bottom - SH_MIN));
-    const r1 = { left: r0.left, top: top1, width: r0.width, height: Math.max(lr.bottom - top1, r0.height) };
+    const p = config.layout && config.layout.tags;
+    if (sheet || !p || document.body.classList.contains('edit')) return;
+    const card = $('.tg-card', body), head = $('.sk-head', card);
+    const cr = card.getBoundingClientRect(), lr = list.getBoundingClientRect(), rr = row.getBoundingClientRect();
+    const rowTop = () => Math.max(row.getBoundingClientRect().top, list.getBoundingClientRect().top) - card.getBoundingClientRect().top;
+    const rowBot = () => {
+      const c = card.getBoundingClientRect();
+      return c.bottom - Math.min(row.getBoundingClientRect().bottom, list.getBoundingClientRect().bottom);
+    };
 
     const el = document.createElement('div');
     el.className = 'tg-sheet';
@@ -3031,23 +3036,35 @@ function mountTags(body) {
     main.spellcheck = false;
     paint(main, it.parts);
     el.appendChild(main);
-    // 先按最终宽度量一下内容要多高，再定最终大小
-    const W = Math.min(vw - 2 * SH_M, Math.max(480, r1.width * 2, Math.round(r1.height * 1.45)), 900);
-    Object.assign(el.style, { left: '0px', top: '0px', width: W + 'px', height: 'auto', visibility: 'hidden' });
-    document.body.appendChild(el);
-    const H = Math.max(r1.height, Math.min(el.offsetHeight, vh - 2 * SH_M));
-    const roomL = r1.left - SH_M, roomR = vw - SH_M - (r1.left + r1.width);
-    let left2 = roomR >= roomL ? r1.left : r1.left + r1.width - W;
-    left2 = Math.max(SH_M, Math.min(left2, vw - SH_M - W));
-    const top2 = Math.max(SH_M, Math.min(r1.top, vh - SH_M - H));
-    const r2 = { left: left2, top: top2, width: W, height: H };
-    Object.assign(el.style, rectKf(r2), { visibility: '' });
+    const padB = cr.bottom - lr.bottom;
+    Object.assign(el.style, { left: lr.left - cr.left + 'px', right: cr.right - lr.right + 'px', top: rowTop() + 'px', bottom: rowBot() + 'px' });
+    card.appendChild(el);
+    void el.offsetHeight;
+    el.classList.add('anim');
 
-    el.animate([
-      rectKf(r0, { opacity: .6, easing: 'cubic-bezier(.3,.7,.4,1)' }),
-      rectKf(r1, { opacity: 1, offset: .42, easing: 'cubic-bezier(.22,.8,.24,1)' }),
-      rectKf(r2),
-    ], { duration: 520 });
+    const timers = [];
+    const later = (fn, ms) => timers.push(setTimeout(fn, ms));
+    const resizing = on => modEl.classList.toggle('sk-resize', on);
+    // ① 往下盖住
+    el.style.bottom = padB + 'px';
+    // ② 拉高 ③ 加宽
+    const W = innerWidth, H = innerHeight;
+    const x = p.x / 100 * W, y = p.y / 100 * H, w = p.w / 100 * W, h = p.h / 100 * H;
+    const nh = Math.max(Math.min(Math.max(h, 440), H - 16), h), nw = Math.max(Math.min(Math.max(w, nh * 1.6), W * 0.6), w);
+    const tall = nh > h + 20, wide = nw > w + 20;
+    modEl.style.zIndex = 20;
+    let t = SH_STEP;
+    later(() => {
+      el.style.top = head.offsetTop + head.offsetHeight + 4 + 'px';
+      if (tall) { resizing(true); Object.assign(modEl.style, { top: clamp(y, 8, H - nh - 8) / H * 100 + '%', height: nh / H * 100 + '%' }); }
+    }, t);
+    t += SH_STEP;
+    if (wide) {
+      const nx = clamp(x + w / 2 > W / 2 ? x + w - nw : x, 8, W - nw - 8);
+      later(() => { resizing(true); Object.assign(modEl.style, { left: nx / W * 100 + '%', width: nw / W * 100 + '%' }); }, t);
+      t += SH_STEP;
+    }
+    later(() => resizing(false), t);
 
     main.contentEditable = 'true';
     main.focus();
@@ -3058,24 +3075,31 @@ function mountTags(body) {
     const close = (keep, instant) => {
       if (closing) return;
       closing = true;
+      timers.forEach(clearTimeout); timers.length = 0;
       main.removeEventListener('keydown', onKey); main.removeEventListener('paste', paste); main.removeEventListener('blur', onBlur);
       document.removeEventListener('pointerdown', outside, true);
+      editMo.disconnect();
       main.contentEditable = 'false';
       const parts = keep ? serialize(main) : null;
-      const d = data(), arr = d[isDone ? 'done' : 'active'];
+      const arr = data()[isDone ? 'done' : 'active'];
       let changed = false;
       if (parts && !parts.length) { const i = arr.findIndex(x => x.id === it.id); if (i >= 0) { arr.splice(i, 1); changed = true; } }   // 清空 = 删除
       else if (parts && JSON.stringify(parts) !== JSON.stringify(it.parts)) { it.parts = parts; changed = true; }
       if (changed) save();
-      const done = () => { el.remove(); sheet = null; if (changed && alive) render(); };
-      if (instant) return done();
-      const cur = el.getBoundingClientRect(), back = row.isConnected ? row.getBoundingClientRect() : r0;
-      const r1b = { left: back.left, top: r1.top, width: back.width, height: r1.height };
-      el.animate([
-        rectKf(cur, { easing: 'cubic-bezier(.5,0,.75,.4)' }),
-        rectKf(r1b, { offset: .5, easing: 'cubic-bezier(.4,0,.6,1)' }),
-        rectKf({ left: back.left, top: Math.max(back.top, lr.top), width: back.width, height: Math.max(8, Math.min(back.bottom, lr.bottom) - Math.max(back.top, lr.top)) }, { opacity: 0 }),
-      ], { duration: 380, fill: 'forwards' }).onfinish = done;
+      const done = () => { el.remove(); resizing(false); modEl.style.zIndex = ''; sheet = null; if (changed && alive) render(); };
+      if (instant) { place(modEl, p); return done(); }
+      const st = modEl.style;
+      let t = 0;
+      if (wide) { resizing(true); Object.assign(st, { left: p.x + '%', width: p.w + '%' }); t += SH_STEP; }
+      later(() => {
+        resizing(true); Object.assign(st, { top: p.y + '%', height: p.h + '%' });
+        // 缩回那一行：卡片高度还在变，按还原后的卡片高度算这一行离底边多远
+        const ch = p.h / 100 * innerHeight, c = card.getBoundingClientRect(), top = rowTop();
+        const rowH = Math.min(row.getBoundingClientRect().bottom, list.getBoundingClientRect().bottom) - c.top - top;
+        Object.assign(el.style, { top: top + 'px', bottom: Math.max(0, ch - top - Math.max(8, rowH)) + 'px', opacity: 0 });
+      }, t);
+      t += SH_STEP;
+      later(done, t);
     };
     const onKey = e => {
       if (e.key === 'Enter' && e.ctrlKey) { e.preventDefault(); newline(main); }
@@ -3087,6 +3111,8 @@ function mountTags(body) {
     // 切到别的窗口也会 blur，那时不收（回来接着写）；真点到别处由下面的 pointerdown 收
     const onBlur = () => { if (document.hasFocus()) close(true); };
     const outside = e => { if (!el.contains(e.target)) close(true); };
+    const editMo = new MutationObserver(() => { if (document.body.classList.contains('edit')) close(true, true); });
+    editMo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
     main.addEventListener('keydown', onKey); main.addEventListener('paste', paste); main.addEventListener('blur', onBlur);
     document.addEventListener('pointerdown', outside, true);
     main.addEventListener('click', e => { if (e.target.classList.contains('tg-img')) e.target.classList.toggle('big'); });
