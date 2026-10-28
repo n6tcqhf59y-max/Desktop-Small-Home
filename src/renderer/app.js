@@ -2693,7 +2693,7 @@ function mountTags(body) {
   body.innerHTML = `<div class="tg-wrap">
     <svg class="tg-string" viewBox="0 0 120 90" preserveAspectRatio="none"><path d="M112 66 C 92 62, 70 70, 52 52 S 22 10, 2 4"/><path class="tw" d="M112 66 C 92 62, 70 70, 52 52 S 22 10, 2 4"/></svg>
     <div class="tg-card"><i class="tg-hole"></i>
-      <div class="sk-head"><span class="tg-back" title="返回（Esc 放弃修改）">‹ 返回</span><span class="title">标签</span><span class="time tg-n"></span></div>
+      <div class="sk-head"><span class="title">标签</span><span class="time tg-n"></span><span class="tg-back" title="返回（Esc 放弃修改）">‹ 返回</span></div>
       <div class="tg-add"><div class="tg-input empty" contenteditable="true" spellcheck="false" data-ph="写一条，回车添加 · 可粘贴截图"></div></div>
       <div class="tg-body"></div>
     </div></div>`;
@@ -3043,122 +3043,158 @@ function mountTags(body) {
     }
   };
 
-  /* ---------- 点开一条：就从这一条原地拉开，整个模块跟着展开看全文 / 编辑 ----------
-   * 不另盖新的一层：就是列表里这一行自己变大，别的东西收起让位（跟股票 / 经济数据详情页同一套模块拉伸）：
-   *   ① 先推到上面：上面的标签和输入框收起，这一条（还是 3 行）滑到标题正下方
-   *   ② 再往下推开：字展开、下面的标签收起淡掉，这一条往下长满；模块同时拉高到 440（放不下就往上挪，最多屏高）
-   *   ③ 最后横向拉开：模块往空间大的一侧加宽到 高 × 1.6（最多屏宽 60%）
-   * 每步 SH_STEP。只改元素样式，不动保存的布局；收起倒着来。进编辑态直接存了还原 */
-  const SH_STEP = 320, modEl = body.parentNode;
+  /* ---------- 点开一条：像一张折着的纸抽出来、展开 ----------
+   * 每条标签当成折在吊牌里的一张完整的纸（.tg-sheet，卡片里的绝对定位层，left/right/top/bottom 都按卡片算，模块变大它跟着变大）：
+   *   ① 浮起：纸从那一行上抬起来（带投影，稍放大），原行藏起
+   *   ② 抽到上面：纸移到标题正下方，压在别的标签上
+   *   ③ 往下拉开：底边带着「卷轴」往下滚到卡片底，字跟着露出来；模块同时拉高到 440（放不下往上挪，最多屏高）
+   *   ④ 横向拉开：纸和模块一起往空间大的一侧加宽到 高 × 1.6（最多屏宽 60%），那一侧边上带卷轴
+   *   ⑤ 融进去：纸的底色和投影淡掉，看起来就是吊牌本身；然后标题旁边「‹ 返回」淡入
+   * 收起倒着来：返回淡出 → 纸浮起 → 收窄 → 卷回 3 行、缩矮 → 落回那一行。
+   * 模块大小只改元素样式，不动保存的布局；进编辑态直接存了还原 */
+  const modEl = body.parentNode, T_LIFT = 140, T_MOVE = 200, T_ROLL = 260, T_WIDE = 300, T_MELT = 220;
   let solo = null;
-  // 收起：max-height 先钉成当前高度，下一帧再过渡到 0；放回 = 去掉 tg-away，回到钉的高度
-  const collapse = el => { el.style.maxHeight = el.offsetHeight + 'px'; el.classList.add('tg-fx'); void el.offsetHeight; el.classList.add('tg-away'); };
-  const uncollapse = el => el.classList.remove('tg-away');
-  const animMax = (el, from, to) => {
-    Object.assign(el.style, { maxHeight: from + 'px', overflow: 'hidden', transition: 'none' });
-    void el.offsetHeight;
-    Object.assign(el.style, { transition: `max-height ${SH_STEP}ms cubic-bezier(.3,.8,.3,1)`, maxHeight: to + 'px' });
-  };
   const openSolo = (it, isDone, row, main) => {
     const p = config.layout && config.layout.tags;
     if (solo || !p || document.body.classList.contains('edit')) return;
-    const card = $('.tg-card', body), kids = [...list.children], at = kids.indexOf(row);
-    const above = kids.slice(0, at), below = kids.slice(at + 1);
+    const card = $('.tg-card', body), head = $('.sk-head', card), back = $('.tg-back', card);
+    const cr = card.getBoundingClientRect(), rr = row.getBoundingClientRect(), mr = main.getBoundingClientRect(), lr = list.getBoundingClientRect();
     const timers = [];
     const later = (fn, ms) => timers.push(setTimeout(fn, ms));
     const resizing = on => modEl.classList.toggle('sk-resize', on);
+    const px = v => Math.round(v) + 'px';
 
-    card.classList.add('solo');   // 标题左边露出「返回」
-    main.classList.add('editing');
-    main.contentEditable = 'true';
-    main.focus();
+    const sh = document.createElement('div');
+    sh.className = 'tg-sheet';
+    const tx = document.createElement('div');
+    tx.className = 'tg-main editing clip' + (isDone ? ' done' : '');
+    tx.spellcheck = false;
+    paint(tx, it.parts);
+    sh.appendChild(tx);
+    // 字的位置跟原行对齐：内边距 = 原行里字离行边的距离
+    const top0 = Math.max(rr.top, lr.top) - cr.top, h0 = Math.min(rr.bottom, lr.bottom) - Math.max(rr.top, lr.top);
+    Object.assign(sh.style, {
+      left: px(rr.left - cr.left), right: px(cr.right - rr.right), top: px(top0), bottom: px(cr.height - top0 - h0),
+      padding: `${px(mr.top - rr.top)} ${px(rr.right - mr.right)} 0 ${px(mr.left - rr.left)}`,
+    });
+    card.appendChild(sh);
+    row.style.visibility = 'hidden';
+    void sh.offsetHeight;
+    sh.classList.add('anim', 'lift');   // ① 浮起
+    tx.contentEditable = 'true';
+    tx.focus();
     const sel = getSelection(), rg = document.createRange();
-    rg.selectNodeContents(main); rg.collapse(false); sel.removeAllRanges(); sel.addRange(rg);
+    rg.selectNodeContents(tx); rg.collapse(false); sel.removeAllRanges(); sel.addRange(rg);
 
-    // ① 推到上面。列表滚动过的话：滚动归零，差的那段挂到第一个元素的负 margin 上一起收掉，这一条不会先跳一下
-    const sy = list.scrollTop;
-    if (sy && above.length) { list.scrollTop = 0; above[0].style.marginTop = -sy + 'px'; }
-    above.forEach(collapse); collapse(addWrap);
-
-    // ② 往下推开 ③ 横向拉开
     const W = innerWidth, H = innerHeight;
     const x = p.x / 100 * W, y = p.y / 100 * H, w = p.w / 100 * W, h = p.h / 100 * H;
     const nh = Math.max(Math.min(Math.max(h, 440), H - 16), h), nw = Math.max(Math.min(Math.max(w, nh * 1.6), W * 0.6), w);
-    const tall = nh > h + 20, wide = nw > w + 20;
+    const tall = nh > h + 20, wide = nw > w + 20, toLeft = x + w / 2 > W / 2;
+    const headBot = head.offsetTop + head.offsetHeight + 4, padB = cr.bottom - lr.bottom;
     modEl.style.zIndex = 20;
-    let t = SH_STEP;
-    later(() => {
-      const h0 = main.offsetHeight;
-      main.classList.remove('clip');
-      animMax(main, h0, main.scrollHeight);
-      later(() => Object.assign(main.style, { maxHeight: '', overflow: '', transition: '' }), SH_STEP);
-      below.forEach(collapse);
-      list.classList.add('solo');
-      row.classList.add('open');
+    let t = T_LIFT;
+    later(() => {   // ② 抽到上面（高度不变，整张往上平移）
+      sh.style.transition = `top ${T_MOVE}ms cubic-bezier(.3,.8,.3,1),bottom ${T_MOVE}ms cubic-bezier(.3,.8,.3,1)`;
+      Object.assign(sh.style, { top: px(headBot), bottom: px(cr.height - headBot - h0) });
+    }, t);
+    t += T_MOVE;
+    later(() => {   // ③ 往下拉开 + 模块拉高
+      sh.style.transition = '';
+      tx.classList.remove('clip');
+      sh.classList.add('roll-y');
+      card.classList.add('solo');   // 后面的列表、输入框淡掉（被纸盖着看不出来，融进去之后才不会透出来）
+      sh.style.bottom = px(padB);
       if (tall) { resizing(true); Object.assign(modEl.style, { top: clamp(y, 8, H - nh - 8) / H * 100 + '%', height: nh / H * 100 + '%' }); }
     }, t);
-    t += SH_STEP;
+    t += T_ROLL;
     if (wide) {
-      const nx = clamp(x + w / 2 > W / 2 ? x + w - nw : x, 8, W - nw - 8);
-      later(() => { resizing(true); Object.assign(modEl.style, { left: nx / W * 100 + '%', width: nw / W * 100 + '%' }); }, t);
-      t += SH_STEP;
+      later(() => {   // ④ 横向拉开
+        sh.classList.remove('roll-y'); sh.classList.add(toLeft ? 'roll-l' : 'roll-r');
+        const nx = clamp(toLeft ? x + w - nw : x, 8, W - nw - 8);
+        resizing(true); Object.assign(modEl.style, { left: nx / W * 100 + '%', width: nw / W * 100 + '%' });
+      }, t);
+      t += T_WIDE;
     }
-    later(() => resizing(false), t);
+    later(() => {   // ⑤ 融进去，然后露出返回
+      resizing(false);
+      sh.classList.remove('roll-y', 'roll-l', 'roll-r', 'lift');
+      sh.classList.add('melt');
+    }, t);
+    t += T_MELT;
+    later(() => back.classList.add('show'), t);
 
     let closing = false;
     const close = (keep, instant) => {
       if (closing) return;
       closing = true;
       timers.forEach(clearTimeout); timers.length = 0;
-      main.removeEventListener('keydown', onKey); main.removeEventListener('paste', paste);
+      tx.removeEventListener('keydown', onKey); tx.removeEventListener('paste', paste);
       document.removeEventListener('pointerdown', outside, true);
       editMo.disconnect();
-      main.contentEditable = 'false';
-      const parts = keep ? serialize(main) : null;
+      tx.contentEditable = 'false';
+      back.classList.remove('show');
+      const parts = keep ? serialize(tx) : null;
       const arr = data()[isDone ? 'done' : 'active'];
-      if (parts && !parts.length) { const i = arr.findIndex(x => x.id === it.id); if (i >= 0) { arr.splice(i, 1); save(); } }   // 清空 = 删除
+      let gone = false;
+      if (parts && !parts.length) { const i = arr.findIndex(x => x.id === it.id); if (i >= 0) { arr.splice(i, 1); save(); gone = true; } }   // 清空 = 删除
       else if (parts && JSON.stringify(parts) !== JSON.stringify(it.parts)) { it.parts = parts; save(); }
-      const done = () => {
-        list.classList.remove('solo');
+      const end = () => {
+        if (sh.isConnected) sh.remove();
         card.classList.remove('solo');
-        addWrap.classList.remove('tg-fx', 'tg-away'); addWrap.style.maxHeight = '';
         resizing(false); modEl.style.zIndex = ''; solo = null;
-        if (alive) render();
       };
-      if (instant) { place(modEl, p); return done(); }
+      if (instant) { place(modEl, p); end(); if (alive) render(); return; }
       const st = modEl.style;
       let t = 0;
-      if (wide) { resizing(true); Object.assign(st, { left: p.x + '%', width: p.w + '%' }); t += SH_STEP; }
-      later(() => {
-        // 缩矮，这一条缩回 3 行，下面的放回来
+      sh.style.transition = '';
+      sh.classList.remove('melt'); sh.classList.add('lift');   // 纸重新浮起来
+      t += T_MELT;
+      if (wide) {
+        later(() => { sh.classList.add(toLeft ? 'roll-l' : 'roll-r'); resizing(true); Object.assign(st, { left: p.x + '%', width: p.w + '%' }); }, t);
+        t += T_WIDE;
+      }
+      later(() => {   // 卷回 3 行、缩矮（bottom 按还原后的卡片高度算）
+        sh.classList.remove('roll-l', 'roll-r'); sh.classList.add('roll-y');
+        tx.scrollTop = 0;
         resizing(true); Object.assign(st, { top: p.y + '%', height: p.h + '%' });
-        const a = main.offsetHeight;
-        list.classList.remove('solo'); row.classList.remove('open'); main.classList.remove('editing');
-        main.classList.add('clip'); const b = main.offsetHeight; main.classList.remove('clip');
-        animMax(main, a, b);
-        below.forEach(uncollapse);
+        sh.style.bottom = px(cr.height - headBot - h0);
       }, t);
-      t += SH_STEP;
-      later(() => {
-        // 上面的和输入框放回来，这一条落回原位
-        if (above.length) above[0].style.marginTop = '';
-        above.forEach(uncollapse); uncollapse(addWrap);
+      t += T_ROLL;
+      later(() => {   // 落回那一行：先把列表按新内容重画好（被纸盖着），再把纸挪到那一行上
+        resizing(false);
+        sh.classList.remove('roll-y');
+        tx.classList.add('clip');
+        if (alive) render();
+        card.classList.remove('solo');
+        const nr = !gone && list.querySelector(`.tg-row[data-fid="${it.id}"]`);
+        if (!nr) { sh.style.opacity = '0'; return; }
+        const c = card.getBoundingClientRect(), l = list.getBoundingClientRect();
+        let r = nr.getBoundingClientRect();
+        if (r.top < l.top) list.scrollTop -= l.top - r.top;
+        else if (r.bottom > l.bottom) list.scrollTop += Math.min(r.top - l.top, r.bottom - l.bottom);
+        r = nr.getBoundingClientRect();
+        nr.style.visibility = 'hidden';
+        sh.style.transition = `top ${T_MOVE}ms cubic-bezier(.3,.8,.3,1),bottom ${T_MOVE}ms cubic-bezier(.3,.8,.3,1),left ${T_MOVE}ms,right ${T_MOVE}ms`;
+        Object.assign(sh.style, { left: px(r.left - c.left), right: px(c.right - r.right), top: px(r.top - c.top), bottom: px(c.bottom - r.bottom) });
+        later(() => { sh.style.transition = ''; sh.classList.remove('lift'); }, T_MOVE);
+        later(() => { nr.style.visibility = ''; }, T_MOVE + T_LIFT);
       }, t);
-      t += SH_STEP;
-      later(done, t);
+      t += T_MOVE + T_LIFT;
+      later(end, t);
     };
     const onKey = e => {
-      if (e.key === 'Enter' && e.ctrlKey) { e.preventDefault(); newline(main); }
+      if (e.key === 'Enter' && e.ctrlKey) { e.preventDefault(); newline(tx); }
       else if (e.key === 'Enter') { e.preventDefault(); close(true); }
       else if (e.key === 'Escape') { e.preventDefault(); close(false); }
       e.stopPropagation();
     };
-    const paste = e => onPaste(main, e);
-    // 点到这一条外面 = 存了收起（切到别的窗口不收，回来接着写）
-    const outside = e => { if (!row.contains(e.target)) close(true); };
+    const paste = e => onPaste(tx, e);
+    // 点到纸外面 = 存了收起（切到别的窗口不收，回来接着写）
+    const outside = e => { if (!sh.contains(e.target)) close(true); };
     const editMo = new MutationObserver(() => { if (document.body.classList.contains('edit')) close(true, true); });
     editMo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
-    main.addEventListener('keydown', onKey); main.addEventListener('paste', paste);
+    tx.addEventListener('keydown', onKey); tx.addEventListener('paste', paste);
+    tx.addEventListener('click', e => { if (e.target.classList.contains('tg-img')) e.target.classList.toggle('big'); });
     document.addEventListener('pointerdown', outside, true);
     solo = { close };
   };
