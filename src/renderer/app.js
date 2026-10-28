@@ -1082,7 +1082,7 @@ ${a.icon} ${a.title}`).join('');
  * 点「＋」→ 向右转到左侧面的搜索页：点某一行只是打开详情看看（不加），点行尾的 ＋ 才加进自选（加到搜索框下面选中的分组）。
  * 自选存在 config.stockWatch = [{ m: 'cn'|'hk'|'us'|'crypto', c: 代码, n: 名字, g?: [所在分组…]（没有 = 只在默认；一只可以同时在多个分组） }]，
  * 分组存 config.stockGroups = ['默认', ...]，当前看的分组 config.skGroup（'全部' 或某个分组）。
- * 模拟买入按分组各记各的：config.skSimG = { 分组名（含「全部」）: { 代码: [{ id, p: 买入价, q: 股数（可以是小数） }] } }，
+ * 模拟买入按分组各记各的：config.skSimG = { 分组名（含「全部」）: { 代码: [{ id, p: 买入价, a: 买入金额, q: 股数 = a / p }] } }，
  * 在哪个分组里点进详情就看 / 设哪个分组的，详情页 K 线上画成一条横贯的虚线。绿涨红跌 */
 const SK_MKT = { cn: 'A股', hk: '港股', us: '美股', crypto: '币' };
 // 详情页的周期：A股有 30 分钟 / 1 小时 K 线，港美股腾讯只给分时和日周月
@@ -1450,10 +1450,10 @@ function mountStocks(body) {
       <div class="sk-ext"></div>
       <div class="sk-stats"></div>
       <div class="sk-sim">
-        <div class="sk-simbar"><div class="chips"></div><span class="sk-btn sim-add" title="填买入价和股数，K 线上画一条虚线，算盈亏（只记在当前分组）">＋ 模拟买入</span><span class="grp"></span></div>
+        <div class="sk-simbar"><div class="chips"></div><span class="sk-btn sim-add" title="填买入价和买入金额，K 线上画一条虚线，算盈亏（只记在当前分组）">＋ 模拟买入</span><span class="grp"></span></div>
         <div class="sk-simform" hidden>
           <label>买入价<input type="number" step="any" min="0" class="f-p"></label>
-          <label>股数<input type="number" step="any" min="0" class="f-q" placeholder="可填 0.5"></label>
+          <label>买入金额<input type="number" step="any" min="0" class="f-a" placeholder="花了多少钱"></label>
           <span class="sk-btn pri f-ok">确定</span><span class="sk-btn f-no">取消</span>
         </div>
       </div>
@@ -1494,9 +1494,9 @@ function mountStocks(body) {
     const sum = skSimSum(g, it.c, price);
     $('.chips', fDet).innerHTML = list.length ? `<span class="tot" title="共 ${skQty(sum.qty)} 股，成本 ${skPrice(it.m, sum.cost)}">总 <b>${skMoney(sum.amt).replace(/^\+/, '')}</b>${
       sum.pnl == null ? '' : ` · 起伏 <b class="${skCls(sum.pnl)}">${skMoney(sum.pnl)}（${skPct(sum.pct)}）</b>`}</span>`
-      + list.map(r => `<span class="rec" data-id="${r.id}">买入 ${skPrice(it.m, r.p)} × ${skQty(skQ(r))} 股${
+      + list.map(r => `<span class="rec" data-id="${r.id}" title="约 ${skQty(skQ(r))} 股">买入 ${skPrice(it.m, r.p)} · ${skMoney(r.p * skQ(r)).replace(/^\+/, '')}${
         price == null ? '' : ` <b class="${skCls(price - r.p)}">${skMoney((price - r.p) * skQ(r))}</b>`}<i class="x" title="删除这笔">✕</i></span>`).join('')
-      : `<span class="tip">「${esc(g)}」里的模拟买入：填买入价和股数，K 线上画一条虚线</span>`;
+      : `<span class="tip">「${esc(g)}」里的模拟买入：填买入价和买入金额，K 线上画一条虚线</span>`;
     fDet.querySelectorAll('.chips .rec .x').forEach(x => x.onclick = () => {
       const id = +x.parentNode.dataset.id;
       skSetSims(g, it.c, skSims(g, it.c).filter(r => r.id !== id));
@@ -1532,21 +1532,22 @@ function mountStocks(body) {
   const closeGpop = () => { const p = $('.sk-gpop', fDet); if (p) p.hidden = true; };
   addEventListener('pointerdown', closeGpop);
   const bindSimForm = () => {
-    const form = $('.sk-simform', fDet), add = $('.sim-add', fDet), fP = $('.f-p', form), fQ = $('.f-q', form);
+    const form = $('.sk-simform', fDet), add = $('.sim-add', fDet), fP = $('.f-p', form), fA = $('.f-a', form);
     const close = () => { form.hidden = true; add.hidden = false; };
     add.onclick = () => {
       const q = quotes.get(cur.c);
       fP.value = q && q.price != null ? +q.price.toFixed(skDec(cur.m, Math.abs(q.price))) : '';
-      fQ.value = '1';
+      fA.value = '';
       form.hidden = false; add.hidden = true;
       fP.focus(); fP.select();
     };
     $('.f-no', form).onclick = close;
     $('.f-ok', form).onclick = () => {
-      const p = +fP.value, q = +fQ.value;
+      const p = +fP.value, a = +fA.value;
       if (!(p > 0)) return fP.focus();
-      if (!(q > 0)) return fQ.focus();   // 股数可以是小数，比如 0.5，但要大于 0
-      skSetSims(curG(), cur.c, [...skSims(curG(), cur.c), { id: Date.now(), p, q }]);
+      if (!(a > 0)) return fA.focus();
+      // 只填金额，股数按 金额 / 买入价 折算（可以是小数），盈亏照旧按股数算
+      skSetSims(curG(), cur.c, [...skSims(curG(), cur.c), { id: Date.now(), p, a, q: a / p }]);
       close(); renderSim();
     };
     form.onkeydown = e => {
