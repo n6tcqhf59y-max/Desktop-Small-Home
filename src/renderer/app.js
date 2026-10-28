@@ -2294,6 +2294,7 @@ function mountNews(body) {
     tfaces[g] = [...f.querySelectorAll('.nw-tface')];
     spinIn[g] = spinner($('.nw-inner', f), tfaces[g]);
     topicIn[g] = [topic(), null, null, null];
+    spinIn[g].turn(0, false);   // 给第 0 面打上 .front（没有 .front 的面 pointer-events:none，滚轮滚不动）
   });
   const { el: cfg, place: placeCfg, dispose: disposeCfg } = modCfg(body);
 
