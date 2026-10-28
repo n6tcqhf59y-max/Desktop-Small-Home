@@ -2282,15 +2282,18 @@ function mountNews(body) {
     <div class="sk-head"><span class="title">新闻</span><span class="time"></span></div>
     <div class="nw-range">${NW_RANGES.map(([v, n]) => `<i data-r="${v}">${n}</i>`).join('')}</div>
     <div class="nw-topic">${NW_TOPICS.map(([v, n]) => `<i data-t="${v}">${n}</i>`).join('')}</div>
-    <div class="stage nw-stage"><div class="cube">${NW_RANGES.map(([v]) => `<div class="face nw-face" data-r="${v}"><div class="stage nw-inner"><div class="cube">${NW_TOPICS.map(([t]) => `<div class="face nw-tface" data-t="${t}"><ul class="list news"></ul></div>`).join('')}</div></div></div>`).join('')}</div></div></div>`;
+    <div class="stage nw-stage"><div class="cube">${NW_RANGES.map(([v]) => `<div class="face nw-face" data-r="${v}"><div class="stage nw-inner"><div class="cube">${[0, 1, 2, 3].map(() => `<div class="face nw-tface"><ul class="list news"></ul></div>`).join('')}</div></div></div>`).join('')}</div></div></div>`;
   const main = $('.nw-main', body);
   const faces = [...body.querySelectorAll('.nw-face')];
   const spin = spinner($('.nw-stage', body), faces);
-  const tfaces = {}, spinIn = {};   // 时间段 → 它里面的话题面 / 话题棱柱
+  // 话题只用四个面（九十度一转，立方体那种转法；面多了每转一格角度太小，看起来就是平移）：切换时把新话题画到下一个面再转过去。
+  // 时间段 → 它里面的四个面 / 立方体 / 每个面现在装的话题
+  const tfaces = {}, spinIn = {}, topicIn = {};
   faces.forEach((f, i) => {
     const g = NW_RANGES[i][0];
     tfaces[g] = [...f.querySelectorAll('.nw-tface')];
     spinIn[g] = spinner($('.nw-inner', f), tfaces[g]);
+    topicIn[g] = [topic(), null, null, null];
   });
   const { el: cfg, place: placeCfg, dispose: disposeCfg } = modCfg(body);
 
@@ -2331,7 +2334,10 @@ function mountNews(body) {
 
   // 画某个时间段那一面（保持它自己的滚动位置）
   const renderFace = (g, t) => {
-    const k = key(g, t), r = cache[k], box = $('.list', tfaces[g][NW_TOPICS.findIndex(x => x[0] === t)]);
+    const k = key(g, t), r = cache[k];
+    const slot = topicIn[g].indexOf(t);
+    if (slot < 0) return;   // 这个话题现在不在任何一面上（预取只填缓存）
+    const box = $('.list', tfaces[g][slot]);
     const list = r ? r.list : [], calAll = r && showCal() ? r.cal || [] : [];
     const cal = calMore.has(k) ? calAll : calAll.slice(0, NW_CAL_FOLD);
     const keep = box.scrollTop;
@@ -2364,12 +2370,22 @@ function mountNews(body) {
     const r = cache[key(range())];
     $('.time', main).textContent = r && r.updated ? nwHm(r.updated) + ' 更新' : '';
     // 每个时间段里的话题棱柱都对到当前话题，只有正在看的那个转给你看，其它的悄悄摆好
-    NW_RANGES.forEach(([g]) => spinIn[g].turn(NW_TOPICS.findIndex(x => x[0] === topic()), anim && g === range()));
+    // 往话题列表后面的方向转（右边的话题）就往前转一面，反过来往回转；其它时间段里的立方体悄悄摆好
+    const ti = x => NW_TOPICS.findIndex(y => y[0] === x);
+    NW_RANGES.forEach(([g]) => {
+      const sp = spinIn[g], now = topicIn[g][sp.index];
+      if (now === topic()) return;
+      const d = ti(topic()) > ti(now) ? 1 : -1, next = (sp.index + d + 4) % 4;
+      topicIn[g][next] = topic();
+      $('.list', tfaces[g][next]).scrollTop = 0;
+      renderFace(g, topic());
+      sp.step(d, anim && g === range());
+    });
     main.querySelectorAll('.nw-range i').forEach(i => i.classList.toggle('on', i.dataset.r === range()));
     main.querySelectorAll('.nw-topic i').forEach(i => i.classList.toggle('on', i.dataset.t === topic()));
     spin.turn(NW_RANGES.findIndex(x => x[0] === range()), anim);
   };
-  const render = () => { body.dataset.theme = theme(); NW_RANGES.forEach(([g]) => NW_TOPICS.forEach(([t]) => renderFace(g, t))); show(false); };
+  const render = () => { body.dataset.theme = theme(); NW_RANGES.forEach(([g]) => topicIn[g].forEach(t => t && renderFace(g, t))); show(false); };
 
   main.querySelectorAll('.nw-range i').forEach(i => i.onclick = () => {
     if (i.dataset.r === range()) return;
@@ -2414,7 +2430,7 @@ function mountNews(body) {
   render();
   load();
   const t = setInterval(load, 10 * 60 * 1000);
-  return () => { alive = false; clearInterval(t); clearTimeout(retry); spin.dispose(); disposeCfg(); };
+  return () => { alive = false; clearInterval(t); clearTimeout(retry); spin.dispose(); Object.values(spinIn).forEach(x => x.dispose()); disposeCfg(); };
 }
 
 /* ===================== 赛事 =====================
