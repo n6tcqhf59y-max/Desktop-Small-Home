@@ -558,7 +558,12 @@ body.edit #editBar{transform:translate(-50%,0)}
 .sk-gpop i:hover{background:rgba(255,255,255,.1)}
 .sk-gpop i b{width:12px;color:#7aa2ff;visibility:hidden}
 .sk-gpop i.on b{visibility:visible} .sk-gpop i.on{color:#fff}
-.stage.spinning .face{pointer-events:none}   /* 股票切分组转动中 */
+/* 切分组时只有列表转：外层 .sk-lwrap 临时搭个小立方体 .sk-lcube，两个列表当正面 / 侧面 */
+.sk-lwrap{flex:1;min-height:0;position:relative;display:flex;flex-direction:column;margin:0 -6px}
+.sk-lwrap>.sk-list{margin:0}
+.sk-lwrap.spinning{pointer-events:none}
+.sk-lcube{position:absolute;inset:0;transform-style:preserve-3d}
+.sk-lcube>.sk-list{position:absolute;inset:0;margin:0;backface-visibility:hidden}
 .sk-simform{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:6px;padding:6px 8px;border-radius:8px;background:rgba(0,0,0,.22);border:1px solid rgba(255,154,60,.35)}
 .sk-simform[hidden]{display:none}
 .sk-simform label{display:flex;align-items:center;gap:4px;color:rgba(255,255,255,.6)}

@@ -1255,7 +1255,7 @@ function mountStocks(body) {
       <div class="sk-head"><span class="time">${esc(lastTime)}</span><span class="add" title="添加股票 / 币">＋</span></div>
       <div class="sk-groups">${[SK_ALL, ...skGroups()].map(n => `<i data-g="${esc(n)}"${n === g ? ' class="on"' : ''}${n !== SK_ALL && n !== SK_DEF_G ? ' title="双击改名"' : ''}>${esc(n)}${
         n !== SK_ALL && n !== SK_DEF_G ? '<b class="x" title="删除分组（股票不删，没有别的分组的回到「默认」）">✕</b>' : ''}</i>`).join('')}<i class="new" title="新建分组">＋</i></div>
-      <div class="sk-list"></div>`;
+      <div class="sk-lwrap"><div class="sk-list"></div></div>`;
     renderList();
     $('.sk-list', fMain).scrollTop = keep;
     const tabs = $('.sk-groups', fMain);
@@ -1264,54 +1264,53 @@ function mountStocks(body) {
     tabs.onwheel = e => { if (!e.deltaY) return; e.preventDefault(); tabs.scrollLeft += e.deltaY; };
     tabs.querySelectorAll('i[data-g]').forEach(t => {
       const n = t.dataset.g;
-      // 切分组整块转过去；改名双击的是当前分组（第一下点当前分组不会转）
+      // 切分组只转下面的列表，标签不重绘，所以双击任意分组都能改名
       t.onclick = e => {
         if (e.target.closest('.x')) return delGroup(n);
         if (curG() === n || spinning) return;
         const order = [SK_ALL, ...skGroups()];
-        spinGroup(n, order.indexOf(n) > order.indexOf(curG()) ? 1 : -1);
+        spinGroup(t, n, order.indexOf(n) > order.indexOf(curG()) ? 1 : -1);
       };
       if (n !== SK_ALL && n !== SK_DEF_G) t.ondblclick = () => editTab(t, n);
     });
     $('.new', tabs).onclick = e => editTab(e.currentTarget, '');
   };
-  /* 切分组的转场：跟点股票进详情一样，整个立方体转 90°（0.85s）。往右边的分组切 = 向左转（新分组在右侧面），往左切 = 向右转。
-   * 做法：新分组先正常渲染进正面（事件都绑好），再把这些节点整个搬到要转过去的侧面，正面换回旧画面的快照；
-   * 转到位后把节点搬回正面、立方体无动画归零，两边内容一样所以看不出跳。侧面原来的详情 / 搜索内容会被清掉，下次进去会重建。
-   * 转动期间整块不响应点击，15 秒刷新也推迟到转完 */
+  /* 切分组的转场：标题栏和分组标签不动（高亮立刻挪到点的分组），只有下面的股票列表像立方体一样转 90°，
+   * 转法和时长跟点股票进详情一样。往右边的分组切 = 向左转（新列表在右侧面），往左切 = 向右转。
+   * 做法：在列表外层临时搭一个小立方体，旧列表放正面、新列表（事件已绑好）放侧面，转完只留新列表、拆掉立方体。
+   * 转动中列表不响应点击，15 秒刷新推迟到转完 */
   let spinning = false, spinPending = false;
-  const spinGroup = (n, dir) => {
-    const side = dir > 0 ? fDet : fSearch;
-    const oldHTML = fMain.innerHTML, oldScroll = $('.sk-list', fMain).scrollTop, tabsLeft = $('.sk-groups', fMain).scrollLeft;
+  const spinGroup = (t, n, dir) => {
     config.skGroup = n; saveSoon(['skGroup']);
-    renderMain();
-    side.replaceChildren(...fMain.childNodes);
-    fMain.innerHTML = oldHTML;
-    $('.sk-list', fMain).scrollTop = oldScroll;
-    const tabs = $('.sk-groups', side), on = $('.sk-groups i.on', side);
-    tabs.scrollLeft = tabsLeft;
-    if (on) on.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    t.parentNode.querySelectorAll('i[data-g]').forEach(x => x.classList.toggle('on', x === t));
+    t.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const wrap = $('.sk-lwrap', fMain), oldL = $('.sk-list', wrap), top = oldL.scrollTop;
+    const newL = document.createElement('div');
+    newL.className = 'sk-list';
+    renderList(newL);
+    const half = wrap.clientWidth / 2, box = document.createElement('div');
+    box.className = 'sk-lcube';
+    wrap.style.perspective = half * 4 + 'px';
+    oldL.style.transform = `rotateY(0deg) translateZ(${half}px)`;
+    newL.style.transform = `rotateY(${dir * 90}deg) translateZ(${half}px)`;
+    box.append(oldL, newL);
+    wrap.append(box);
+    oldL.scrollTop = top;
     spinning = true;
-    stage.classList.add('spinning');
-    cube.style.setProperty('--rot', dir > 0 ? '-90deg' : '90deg');
-    setTimeout(() => {
-      if (!alive) return;
-      const left = $('.sk-groups', side).scrollLeft;
-      fMain.replaceChildren(...side.childNodes);
-      side.innerHTML = '';
-      $('.sk-groups', fMain).scrollLeft = left;
-      cube.style.transition = 'none';
-      cube.style.setProperty('--rot', '0deg');
-      requestAnimationFrame(() => requestAnimationFrame(() => {
-        cube.style.transition = '';
-        spinning = false; stage.classList.remove('spinning');
-        if (spinPending) { spinPending = false; renderMain(); }
-      }));
-    }, 870);
+    wrap.classList.add('spinning');
+    const anim = box.animate([{ transform: `translateZ(${-half}px) rotateY(0deg)` }, { transform: `translateZ(${-half}px) rotateY(${-dir * 90}deg)` }],
+      { duration: 850, easing: 'cubic-bezier(.6,0,.25,1)', fill: 'forwards' });
+    anim.onfinish = () => {
+      newL.style.transform = '';
+      wrap.replaceChildren(newL);
+      wrap.style.perspective = '';
+      wrap.classList.remove('spinning');
+      spinning = false;
+      if (spinPending && alive) { spinPending = false; renderMain(); }
+    };
   };
-  const renderList = () => {
+  const renderList = (box = $('.sk-list', fMain)) => {
     const g = curG(), list = g === SK_ALL ? config.stockWatch : config.stockWatch.filter(it => skGrps(it).includes(g));
-    const box = $('.sk-list', fMain);
     box.innerHTML = list.length ? list.map(it => {
         const q = quotes.get(it.c), sum = skSimSum(it.c, q && q.price);
         return `<div class="sk-row" data-c="${esc(it.c)}">
