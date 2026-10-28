@@ -2587,7 +2587,8 @@ function mountWallpaper(body) {
  *   · 顶部输入框：回车添加（新的排最上面），Shift / Ctrl+回车换行，截图可直接粘贴到光标处，点别处也会把写了的内容存进去；Esc 放弃
  *   · 点前面的方框 = 完成：打勾弹一下 → 这条从吊牌上「撕下来」（撕纸声）→ 飘进「已完成」（折叠区，保留两天自动清掉）
  *     点已完成里的 ✓ = 恢复：那条从已完成里揭起来，飞回列表最上面「啪」地贴上
- *   · 点文字 = 就地编辑（超过 5 行的先展开，再点才编辑，已完成的也能改），回车保存（点别处也存），Ctrl+回车换行，清空 = 删除，Esc 放弃
+ *   · 列表里每条最多显示 3 行。点文字 = 这条展开成一张大纸（先往下盖住下面的标签，再往左 / 右拉宽成横的长方形），
+ *     在里面看全文、直接改（已完成的也能改）：回车保存（点别处也存），Ctrl+回车换行，清空 = 删除，Esc 放弃
  *   · 按住一条不动 0.22 秒再拖 = 调整顺序；右键 = 删除；点缩略图放大 / 缩小
  * 数据存在 config.tagNotes = { active: [{ id, ts, parts: [{ t: 'text'|'img', v }] }], done: [ …, doneAt ] }，
  * 第一次从旧版 config.tags（[{ id, t }]）迁移过来，旧键不删。
@@ -2722,11 +2723,9 @@ function mountTags(body) {
     main.className = 'tg-main clip' + (isDone ? ' done' : '');
     paint(main, it.parts);
     const clamped = () => main.classList.contains('clip') && main.scrollHeight > main.clientHeight + 1;
-    main.onclick = e => {
-      if (main.isContentEditable || Date.now() - dragEndedAt < 250) return;
-      if (clamped()) return unfold(main);
-      if (e.target.classList.contains('tg-img')) return e.target.classList.toggle('big');
-      startEdit(it, isDone, main);
+    main.onclick = () => {
+      if (Date.now() - dragEndedAt < 250) return;
+      openSheet(it, isDone, row);
     };
     row.append(cb, main);
     row.oncontextmenu = e => {
@@ -2740,7 +2739,7 @@ function mountTags(body) {
       cancelPress();
       press = { el: row, x: e.clientX, y: e.clientY, timer: setTimeout(() => beginDrag(), TG_HOLD) };
     };
-    requestAnimationFrame(() => { main.title = clamped() ? '点击展开' : '点击编辑'; });
+    requestAnimationFrame(() => { main.title = clamped() ? '点击展开看全文 / 编辑' : '点击编辑'; });
     return row;
   };
 
@@ -2912,7 +2911,7 @@ function mountTags(body) {
     };
   };
 
-  /* ---------- 动画：FLIP / 展开折叠 ---------- */
+  /* ---------- 动画：FLIP ---------- */
   const snap = () => new Map([...list.querySelectorAll('[data-fid]')].map(el => [el.dataset.fid, el.getBoundingClientRect()]));
   const flip = prev => {
     if (!prev.size) return;
@@ -2930,34 +2929,6 @@ function mountTags(body) {
       });
     }
   };
-  const animH = (el, from, to, after) => {
-    el.dataset.folding = '1';
-    Object.assign(el.style, { overflow: 'hidden', maxHeight: from + 'px' });
-    void el.offsetHeight;
-    el.style.transition = 'max-height .26s cubic-bezier(.22,.8,.24,1)';
-    el.style.maxHeight = to + 'px';
-    setTimeout(() => { if (after) after(); Object.assign(el.style, { transition: '', maxHeight: '', overflow: '' }); delete el.dataset.folding; }, 260);
-  };
-  const unfold = m => {
-    if (m.dataset.folding) return;
-    const from = m.getBoundingClientRect().height;
-    m.classList.remove('clip');
-    animH(m, from, m.scrollHeight);
-    m.title = '点击编辑';
-  };
-  const fold = m => {
-    if (m.dataset.folding) return;
-    const from = m.getBoundingClientRect().height;
-    m.classList.add('clip');
-    const to = m.getBoundingClientRect().height;
-    m.classList.remove('clip');
-    animH(m, from, to, () => m.classList.add('clip'));
-    m.title = '点击展开';
-  };
-  // 点别处：展开着的长标签收回去
-  list.addEventListener('click', e => {
-    for (const m of list.querySelectorAll('.tg-main:not(.clip)')) if (!m.isContentEditable && !m.contains(e.target)) fold(m);
-  });
 
   /* ---------- 可编辑框：文字 + 图片按阅读顺序存成 parts ---------- */
   const serialize = root => {
@@ -3038,31 +3009,88 @@ function mountTags(body) {
     }
   };
 
-  const startEdit = (it, isDone, main) => {
-    main.classList.remove('clip');
-    main.classList.add('editing');
+  /* ---------- 点开一条：展开成大纸看全文 / 编辑 ----------
+   * 大纸（.tg-sheet）挂在 document.body 上（卡片有 mask，里面的东西出不了卡片边），从那一行的位置长出来：
+   *   ① 往下长到列表底，把下面的标签盖住（这一行太靠底就往上借，至少 SH_MIN 高）
+   *   ② 往空间大的那一侧拉宽成横的长方形，内容还放不下就再长高（不出屏幕，再多就在纸里滚）
+   * 收起时倒着来：先收窄，再缩回那一行。纸里就是可编辑的正文，点进去就能改 */
+  const SH_MIN = 180, SH_M = 12;
+  let sheet = null;
+  const rectKf = (r, extra) => ({ left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px', ...extra });
+  const openSheet = (it, isDone, row) => {
+    if (sheet) return;
+    const lr = list.getBoundingClientRect(), rr = row.getBoundingClientRect(), vw = innerWidth, vh = innerHeight;
+    const r0 = { left: rr.left, top: Math.max(rr.top, lr.top), width: rr.width, height: Math.min(rr.bottom, lr.bottom) - Math.max(rr.top, lr.top) };
+    const top1 = Math.max(lr.top, Math.min(r0.top, lr.bottom - SH_MIN));
+    const r1 = { left: r0.left, top: top1, width: r0.width, height: Math.max(lr.bottom - top1, r0.height) };
+
+    const el = document.createElement('div');
+    el.className = 'tg-sheet';
+    const main = document.createElement('div');
+    main.className = 'tg-main editing' + (isDone ? ' done' : '');
+    main.spellcheck = false;
+    paint(main, it.parts);
+    el.appendChild(main);
+    // 先按最终宽度量一下内容要多高，再定最终大小
+    const W = Math.min(vw - 2 * SH_M, Math.max(480, r1.width * 2, Math.round(r1.height * 1.45)), 900);
+    Object.assign(el.style, { left: '0px', top: '0px', width: W + 'px', height: 'auto', visibility: 'hidden' });
+    document.body.appendChild(el);
+    const H = Math.max(r1.height, Math.min(el.offsetHeight, vh - 2 * SH_M));
+    const roomL = r1.left - SH_M, roomR = vw - SH_M - (r1.left + r1.width);
+    let left2 = roomR >= roomL ? r1.left : r1.left + r1.width - W;
+    left2 = Math.max(SH_M, Math.min(left2, vw - SH_M - W));
+    const top2 = Math.max(SH_M, Math.min(r1.top, vh - SH_M - H));
+    const r2 = { left: left2, top: top2, width: W, height: H };
+    Object.assign(el.style, rectKf(r2), { visibility: '' });
+
+    el.animate([
+      rectKf(r0, { opacity: .6, easing: 'cubic-bezier(.3,.7,.4,1)' }),
+      rectKf(r1, { opacity: 1, offset: .42, easing: 'cubic-bezier(.22,.8,.24,1)' }),
+      rectKf(r2),
+    ], { duration: 520 });
+
     main.contentEditable = 'true';
     main.focus();
-    const sel = getSelection(), r = document.createRange();
-    r.selectNodeContents(main); r.collapse(false); sel.removeAllRanges(); sel.addRange(r);
-    const teardown = () => {
-      main.contentEditable = 'false'; main.classList.remove('editing');
-      main.removeEventListener('keydown', onKey); main.removeEventListener('paste', paste); main.removeEventListener('blur', commit);
-    };
-    const commit = () => {
-      const parts = serialize(main);
-      teardown();
-      if (!parts.length) return remove(it.id, isDone);   // 清空 = 删除
-      it.parts = parts; save(); render();
+    const sel = getSelection(), rg = document.createRange();
+    rg.selectNodeContents(main); rg.collapse(false); sel.removeAllRanges(); sel.addRange(rg);
+
+    let closing = false;
+    const close = (keep, instant) => {
+      if (closing) return;
+      closing = true;
+      main.removeEventListener('keydown', onKey); main.removeEventListener('paste', paste); main.removeEventListener('blur', onBlur);
+      document.removeEventListener('pointerdown', outside, true);
+      main.contentEditable = 'false';
+      const parts = keep ? serialize(main) : null;
+      const d = data(), arr = d[isDone ? 'done' : 'active'];
+      let changed = false;
+      if (parts && !parts.length) { const i = arr.findIndex(x => x.id === it.id); if (i >= 0) { arr.splice(i, 1); changed = true; } }   // 清空 = 删除
+      else if (parts && JSON.stringify(parts) !== JSON.stringify(it.parts)) { it.parts = parts; changed = true; }
+      if (changed) save();
+      const done = () => { el.remove(); sheet = null; if (changed && alive) render(); };
+      if (instant) return done();
+      const cur = el.getBoundingClientRect(), back = row.isConnected ? row.getBoundingClientRect() : r0;
+      const r1b = { left: back.left, top: r1.top, width: back.width, height: r1.height };
+      el.animate([
+        rectKf(cur, { easing: 'cubic-bezier(.5,0,.75,.4)' }),
+        rectKf(r1b, { offset: .5, easing: 'cubic-bezier(.4,0,.6,1)' }),
+        rectKf({ left: back.left, top: Math.max(back.top, lr.top), width: back.width, height: Math.max(8, Math.min(back.bottom, lr.bottom) - Math.max(back.top, lr.top)) }, { opacity: 0 }),
+      ], { duration: 380, fill: 'forwards' }).onfinish = done;
     };
     const onKey = e => {
       if (e.key === 'Enter' && e.ctrlKey) { e.preventDefault(); newline(main); }
-      else if (e.key === 'Enter') { e.preventDefault(); commit(); }   // 直接存，别靠 blur：窗口没拿到系统焦点时 blur() 不发事件
-      else if (e.key === 'Escape') { e.preventDefault(); teardown(); render(); }
+      else if (e.key === 'Enter') { e.preventDefault(); close(true); }   // 直接存，别靠 blur：窗口没拿到系统焦点时 blur() 不发事件
+      else if (e.key === 'Escape') { e.preventDefault(); close(false); }
       e.stopPropagation();
     };
     const paste = e => onPaste(main, e);
-    main.addEventListener('keydown', onKey); main.addEventListener('paste', paste); main.addEventListener('blur', commit);
+    // 切到别的窗口也会 blur，那时不收（回来接着写）；真点到别处由下面的 pointerdown 收
+    const onBlur = () => { if (document.hasFocus()) close(true); };
+    const outside = e => { if (!el.contains(e.target)) close(true); };
+    main.addEventListener('keydown', onKey); main.addEventListener('paste', paste); main.addEventListener('blur', onBlur);
+    document.addEventListener('pointerdown', outside, true);
+    main.addEventListener('click', e => { if (e.target.classList.contains('tg-img')) e.target.classList.toggle('big'); });
+    sheet = { close };
   };
 
   /* ---------- 顶部输入框 ---------- */
@@ -3096,6 +3124,7 @@ function mountTags(body) {
   render();
   const purgeTimer = setInterval(() => { if (purge()) { save(); render(); } }, 3600e3);
   return () => {
+    if (sheet) sheet.close(true, true);
     alive = false; clearInterval(purgeTimer); cancelPress();
     document.querySelectorAll('.tg-strip').forEach(el => el.remove());
     removeEventListener('pointermove', onMove); removeEventListener('pointerup', onUp); removeEventListener('blur', onBlurWin);
