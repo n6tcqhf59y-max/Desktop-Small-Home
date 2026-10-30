@@ -462,6 +462,7 @@ function multiMenuItems(items) {
 const RECYCLE_BIN = '::{645FF040-5081-101B-9F08-00AA002F954E}';
 function iconMenuItems(ic) {
   const it = ic._it, p = it.path, isLnk = /\.lnk$/i.test(p);
+  const isNotes = isLnk && /笔记收纳/.test(p.split('\\').pop());   // 笔记收纳的快捷方式：右键多一项「新建笔记」
   // 此电脑 / 回收站：不是文件，复制、改名、删除都没意义；原生菜单里有「清空回收站」「管理」等
   if (it.virtual) return [
     { label: '打开', icon: 'open', bold: true, run: () => launchIcon(ic) },
@@ -473,6 +474,7 @@ function iconMenuItems(ic) {
   const isArc = !it.isDir && ARCHIVE.test(p), arcName = p.split('\\').pop().replace(ARCHIVE, '');
   return [
     { label: '打开', icon: 'open', bold: true, run: () => launchIcon(ic) },
+    isNotes && { label: '新建笔记', icon: 'newFolder', run: () => desk.launchWith(p, '--new-note').then(ok => ok || toast('没能启动笔记收纳', true)) },
     it.kind === 'apps' && RUNNABLE.test(p) && { label: '以管理员身份运行', icon: 'shield', run: () => desk.runas(p) },
     { label: isLnk ? '打开文件所在的位置' : '在资源管理器中显示', icon: 'folder', run: () => desk.reveal(p) },
     it.kind === 'apps' && RUNNABLE.test(p) && { label: '卸载', icon: 'uninstall', danger: true, run: () => uninstallApp(p) },

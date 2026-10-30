@@ -397,7 +397,10 @@ function folderHandler(isDrive) {
 /* 没开注册表接管、只靠后台监听的 Nook：它在跑就把路径直接塞给它（单实例，
  * second-instance 会把路径转给已开的窗口）。在不在跑看 tasklist（userData 里的
  * lockfile 实测 Nook 开着时 existsSync 也是 false，不可靠）。
- * 命令行从 Nook 主进程（不带 --type= 的那个）抄，开发态/安装版都适用。 */
+ * 只取进程的 ExecutablePath，不抄 CommandLine：开机自启那条命令曾经没给
+ * "C:\projects-claude\File Manager" 加引号，按空格一拆就成了 "...\File"，
+ * 拉起的 Nook 报 "Unable to find Electron app"；还会把 --hidden 一起抄过来。
+ * 开发态的 exe 在 <app>\node_modules\electron\dist\ 下，app 目录由此倒推。 */
 function nookRunning() {
   return new Promise(resolve => execFile('tasklist', ['/FI', 'IMAGENAME eq Nook.exe', '/NH'], { windowsHide: true },
     (err, out) => resolve(!err && /nook\.exe/i.test(String(out)))));
@@ -407,14 +410,17 @@ function queryNook() {
   if (nookQuery) return nookQuery;
   nookQuery = new Promise(resolve => {
     const ps = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" +
-      "(Get-CimInstance Win32_Process -Filter \"Name='Nook.exe'\" | ? { $_.CommandLine -notmatch ' --type=' } | select -First 1).CommandLine";
+      "(Get-CimInstance Win32_Process -Filter \"Name='Nook.exe'\" | ? { $_.CommandLine -notmatch ' --type=' } | select -First 1).ExecutablePath";
     const p = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true });
     let out = '';
     p.stdout.on('data', d => out += d.toString('utf8'));
     p.on('error', () => resolve(null));
     p.on('close', () => {
-      const argv = (out.trim().match(/"[^"]*"|\S+/g) || []).map(s => s.replace(/^"|"$/g, ''));
-      if (argv.length && fs.existsSync(argv[0])) nookArgv = argv;
+      const exe = out.trim();
+      if (exe && fs.existsSync(exe)) {
+        const m = /^(.*)\\node_modules\\electron\\dist\\[^\\]+$/i.exec(exe);
+        nookArgv = m ? [exe, m[1]] : [exe];
+      }
       nookQuery = null;
       resolve(nookArgv);
     });
@@ -472,6 +478,16 @@ const onDesktop = p => typeof p === 'string' && DESKTOP_DIRS.some(d => path.dirn
 const errText = e => (e && (e.code === 'EPERM' || e.code === 'EACCES')) ? '没有权限（公共桌面的图标要管理员权限）'
   : (e && e.code === 'EBUSY') ? '文件正被占用' : (e && e.message) || '操作失败';
 
+// 桌面上的快捷方式带一个额外参数启动（右键「新建笔记」= 笔记收纳的 --new-note）：读出 .lnk 的目标和原有参数，再追加 arg
+ipcMain.handle('desktop:launchWith', (_e, p, arg) => {
+  if (!onDesktop(p) || !/^--[\w-]+$/.test(arg) || !/\.lnk$/i.test(p)) return false;
+  try {
+    const l = shell.readShortcutLink(p);
+    const args = (l.args || '').match(/"[^"]*"|\S+/g) || [];
+    spawn(l.target, [...args.map(a => a.replace(/^"|"$/g, '')), arg], { cwd: l.cwd || path.dirname(l.target), detached: true, stdio: 'ignore' }).unref();
+    return true;
+  } catch (e) { log('[launchWith]', e.message); return false; }
+});
 ipcMain.handle('desktop:runas', (_e, p) => { if (onDesktop(p)) shellMenu('--verb', 'runas', p); });
 ipcMain.handle('desktop:props', (_e, p) => { if (onDesktop(p) || isVirtual(p)) shellMenu('--verb', 'properties', p); });
 // p 可以是单个路径或路径数组（多选）

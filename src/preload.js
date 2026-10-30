@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('desk', {
   menu: call('desktop:menu'),
   emptyBin: call('desktop:emptyBin'),
   runas: call('desktop:runas'),
+  launchWith: call('desktop:launchWith'),
   props: call('desktop:props'),
   copyFile: call('desktop:copy'),
   copyPath: call('desktop:copyPath'),
