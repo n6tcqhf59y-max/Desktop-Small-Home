@@ -414,6 +414,10 @@ body.edit .mod.active .size{display:block;position:absolute;bottom:8px;left:12px
 .face:nth-child(2){transform:rotateY(90deg) translateZ(var(--half,600px))}
 .face:nth-child(3){transform:rotateY(-90deg) translateZ(var(--half,600px))}
 .face:not(.front){pointer-events:none}
+.stage.flat{perspective:none}
+.stage.flat .cube{transform:none;transform-style:flat;transition:none}
+.stage.flat .face{transform:none}
+.stage.flat .face:not(.front){visibility:hidden}
 .face{border-radius:28px;padding:16px 14px 8px;
   background:linear-gradient(160deg,rgba(255,255,255,.16),rgba(255,255,255,.03) 45%),rgba(16,20,34,.34);
   backdrop-filter:blur(30px) saturate(170%) brightness(.8);
@@ -498,6 +502,13 @@ body.edit #editBar{transform:translate(-50%,0)}
 .mod.stocks::before{display:none}
 .mod.stocks>.body{padding:0;overflow:visible}
 .mod.stocks .face{border-radius:24px;padding:14px 14px 10px}
+/* 股票的毛玻璃不用 backdrop-filter（在 3D 层里按位置会一闪一闪），改成面里垫一张「对齐好的、模糊过的壁纸」：
+   ::before 比面大 40px（模糊不会在边上漏出透明），clip-path 再切回面的形状；壁纸大小 / 偏移由 mountStocks 里 glassSync 每帧对齐 */
+.mod.stocks .face{backdrop-filter:none;background:none;isolation:isolate}
+.mod.stocks .face::before{content:"";position:absolute;inset:-40px;z-index:-1;pointer-events:none;clip-path:inset(40px round 24px);
+  background:linear-gradient(160deg,rgba(255,255,255,.16),rgba(255,255,255,.03) 45%),linear-gradient(rgba(16,20,34,.34),rgba(16,20,34,.34)),var(--wall) var(--gx,0) var(--gy,0)/var(--gw,cover) var(--gh,auto) no-repeat;
+  filter:blur(30px) saturate(170%) brightness(.8)}
+.mod.sk-full .face::before{display:none}
 .chg{justify-self:end;padding:3px 0;border-radius:6px;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;width:68px;text-align:center;color:#fff;text-shadow:none}
 .chg.up{background:var(--up)} .chg.down{background:var(--down)} .chg.flat{background:rgba(255,255,255,.22)}
 .mk{font-style:normal;font-size:10px;line-height:1;padding:2px 4px;border-radius:4px;margin-right:5px;text-shadow:none;font-weight:600;vertical-align:1px}
@@ -539,16 +550,17 @@ body.edit #editBar{transform:translate(-50%,0)}
 .sk-res:not(.added) .st:hover{background:rgba(122,162,255,.55);color:#fff}
 .sk-res.added .st{background:none;cursor:default}
 .sk-res.fresh{animation:skFresh 1.4s ease}
-/* 分组：列表上方一排标签 */
+/* 分组：列表上方一排胶囊按钮（跟新闻的话题按钮一个样子），选中的是白底黑字 */
 .sk-groups{flex:none;display:flex;align-items:center;gap:4px;overflow-x:auto;overflow-y:hidden;margin-bottom:6px;white-space:nowrap}
 .sk-groups::-webkit-scrollbar{display:none}
-.sk-groups i{font-style:normal;flex:none;font-size:12px;padding:3px 10px;border-radius:7px;cursor:pointer;color:rgba(255,255,255,.65);position:relative}
-.sk-groups i:hover{color:#fff;background:rgba(255,255,255,.08)}
-.sk-groups i.on{color:#fff;font-weight:700;background:rgba(255,255,255,.18)}
-.sk-groups i .x{display:none;position:absolute;right:-3px;top:-4px;width:14px;height:14px;line-height:14px;text-align:center;border-radius:50%;font-size:8px;font-weight:400;background:rgba(40,44,56,.95);color:#ff8a8f}
-.sk-groups i:hover .x{display:block}
-.sk-groups i.arm{background:rgba(246,70,93,.25);color:#fff}
-.sk-groups i.arm .x{display:block;position:static;width:auto;height:auto;line-height:inherit;margin-left:6px;padding:0 5px;border-radius:5px;font-size:11px;font-weight:700;background:#f6465d;color:#fff}
+.sk-groups i{font-style:normal;flex:none;font-size:12px;font-weight:600;padding:3px 10px;border-radius:999px;cursor:pointer;color:rgba(255,255,255,.65);background:rgba(255,255,255,.08);position:relative;user-select:none}
+.sk-groups i:hover{color:#fff}
+.sk-groups i.on{background:rgba(255,255,255,.92);color:#15171c;text-shadow:none}
+.sk-groups i.ctx-on{color:#fff;background:rgba(255,255,255,.2)}
+.sk-groups i.ctx-on.on{background:rgba(255,255,255,.92);color:#15171c}
+/* 长按拖动排序：拿起来的那个浮起、跟着手指走 */
+.sk-groups i.lift{z-index:2;cursor:grabbing;box-shadow:0 4px 14px rgba(0,0,0,.4);outline:1px solid rgba(255,255,255,.5)}
+.sk-groups.sorting{cursor:grabbing}
 .sk-groups i.new{color:rgba(255,255,255,.5);padding:3px 8px}
 .sk-groups i.editing{padding:0;background:none}
 .sk-groups i.editing input{width:80px;font:inherit;font-size:12px;color:#fff;background:rgba(0,0,0,.35);border:1px solid rgba(122,162,255,.8);border-radius:7px;padding:2px 8px;outline:none}
@@ -734,6 +746,9 @@ body.edit .mod.econ .ec-tile{cursor:inherit}
 [data-theme="paper"] .sk-res:hover{background:rgba(0,0,0,.05)}
 [data-theme="paper"] .sk-res .nm small{color:rgba(0,0,0,.5)} [data-theme="paper"] .sk-res .st{color:rgba(0,0,0,.5)}
 [data-theme="paper"] .sk-shead .back:hover{color:#000}
+[data-theme="paper"] .sk-groups i{background:rgba(0,0,0,.06);color:rgba(0,0,0,.55)}
+[data-theme="paper"] .sk-groups i:hover{color:#000}
+[data-theme="paper"] .sk-groups i.on{background:#1d1d1f;color:#fff}
 
 /* 玻璃：沿用 .face 的毛玻璃，方块半透明 */
 [data-theme="glass"] .ec-tile{background:linear-gradient(150deg,rgba(255,255,255,.14),rgba(255,255,255,.04));border:1px solid rgba(255,255,255,.16);
@@ -775,7 +790,7 @@ body.edit .sk-fs{display:none}
 
 /* 全屏状态：直角铺满、底色更实（看得清），字号整体放大，多显示扩展指标 */
 .mod.sk-full .face{border-radius:0;border:none;padding:22px 32px 16px;
-  background:linear-gradient(180deg,rgba(18,23,38,.96),rgba(9,12,20,.97));backdrop-filter:blur(30px)}
+  background:linear-gradient(180deg,rgba(18,23,38,.96),rgba(9,12,20,.97));backdrop-filter:none}
 .mod.sk-full .sk-dhead{gap:14px;padding-bottom:4px}
 .mod.sk-full .sk-dhead .back{font-size:38px;color:rgba(255,255,255,.75)}
 .mod.sk-full .sk-dhead .nm b{font-size:28px}
@@ -902,7 +917,7 @@ body.edit .sk-fs{display:none}
    颜色都走变量：--ink 正文 / --mute 次要 / --line 分隔线 / --hov 悬停底 / --ok 打勾色 / --field 输入框底 */
 .mod.tags::before{display:none}
 .mod.tags>.body{padding:0;overflow:visible;text-shadow:none}
-.tg-wrap{position:absolute;inset:0;filter:drop-shadow(0 14px 22px rgba(0,0,0,.32)) drop-shadow(0 2px 3px rgba(0,0,0,.25))}
+.tg-wrap{position:absolute;inset:0;will-change:filter;filter:drop-shadow(0 14px 22px rgba(0,0,0,.32)) drop-shadow(0 2px 3px rgba(0,0,0,.25))}
 .tg-card{position:absolute;inset:0;display:flex;flex-direction:column;padding:12px 14px 10px;color:var(--ink);overflow:hidden;
   --ink:#fff;--mute:rgba(255,255,255,.55);--line:rgba(255,255,255,.1);--hov:rgba(255,255,255,.08);--ok:#7fd1b9;--field:rgba(0,0,0,.22)}
 .tg-string,.tg-hole{display:none}

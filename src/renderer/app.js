@@ -1212,10 +1212,35 @@ function mountStocks(body) {
   const setHalf = () => stage.style.setProperty('--half', stage.clientWidth / 2 + 'px');
   const ro = new ResizeObserver(setHalf);
   ro.observe(stage); setHalf();
+  stage.classList.add('flat');
+
+  /* 毛玻璃：每帧把「模糊壁纸」对齐到模块底下（#wall 是 inset:-16px 的 cover，这里照同样算法算出整张壁纸的大小，
+   * 再减去 ::before 的左上角，得到 background 的偏移）。位置没变就不写，缩放 / 加宽 / 全屏动画期间也能跟上 */
+  let glassRaf = 0, glassKey = '';
+  const glassSync = () => {
+    glassRaf = requestAnimationFrame(glassSync);
+    if (!wallInfo) return;
+    const r = stage.getBoundingClientRect(), W = innerWidth, H = innerHeight;
+    const key = `${r.left}|${r.top}|${W}|${H}|${wallInfo.u}`;
+    if (key === glassKey) return;
+    glassKey = key;
+    const bw = W + 32, bh = H + 32, sc = Math.max(bw / wallInfo.iw, bh / wallInfo.ih);
+    const gw = wallInfo.iw * sc, gh = wallInfo.ih * sc;
+    stage.style.setProperty('--gw', gw + 'px'); stage.style.setProperty('--gh', gh + 'px');
+    stage.style.setProperty('--gx', (-16 + (bw - gw) / 2 - (r.left - 40)) + 'px');
+    stage.style.setProperty('--gy', (-16 + (bh - gh) / 2 - (r.top - 40)) + 'px');
+  };
+  glassSync();
 
   // 详情在右侧面（向左转 -90°），搜索在左侧面（向右转 +90°）
+  /* 停在列表页时把立方体压平（去掉 perspective / preserve-3d）：3D 层里的 backdrop-filter 在某些位置会一闪一闪，
+   * 只有转场期间才需要 3D。转走前先去掉 .flat 并强制回流，转回来 0.9 秒后再压平 */
+  let flatTimer = null;
   const rotate = v => {
     view = v;
+    clearTimeout(flatTimer);
+    stage.classList.remove('flat'); void cube.offsetWidth;
+    if (v === 'main') flatTimer = setTimeout(() => { if (alive && view === 'main') stage.classList.add('flat'); }, 900);
     cube.style.setProperty('--rot', v === 'detail' ? '-90deg' : v === 'search' ? '90deg' : '0deg');
     fMain.classList.toggle('front', v === 'main');
     fDet.classList.toggle('front', v === 'detail');
@@ -1290,12 +1315,19 @@ function mountStocks(body) {
     if (editingTab) return;   // 正在给分组起名，15 秒刷新别把输入框冲掉
     if (spinning) { spinPending = true; return; }
     const g = curG();
+    // 标题栏和分组标签没变（只是 15 秒刷新）就原地更新，不整块重画
+    const sig = g + '|' + skGroups().join('|');
+    if ($('.sk-groups', fMain) && fMain._sig === sig) {
+      $('.sk-head .time', fMain).textContent = lastTime;
+      renderList();
+      return;
+    }
+    fMain._sig = sig;
     const keep = $('.sk-list', fMain) ? $('.sk-list', fMain).scrollTop : 0;
     const keepTabs = $('.sk-groups', fMain) ? $('.sk-groups', fMain).scrollLeft : 0;
     fMain.innerHTML = `
       <div class="sk-head"><span class="time">${esc(lastTime)}</span><span class="add" title="添加股票 / 币">＋</span></div>
-      <div class="sk-groups">${skGroups().map(n => `<i data-g="${esc(n)}"${n === g ? ' class="on"' : ''} title="双击改名">${esc(n)}${
-        skGroups().length > 1 ? '<b class="x" title="删除分组">✕</b>' : ''}</i>`).join('')}<i class="new" title="新建分组">＋</i></div>
+      <div class="sk-groups">${skGroups().map(n => `<i data-g="${esc(n)}"${n === g ? ' class="on"' : ''} title="双击改名，右键删除">${esc(n)}</i>`).join('')}<i class="new" title="新建分组">＋</i></div>
       <div class="sk-lwrap"><div class="sk-list"></div></div>`;
     renderList();
     $('.sk-list', fMain).scrollTop = keep;
@@ -1307,14 +1339,79 @@ function mountStocks(body) {
       const n = t.dataset.g;
       // 切分组只转下面的列表，标签不重绘，所以双击任意分组都能改名
       t.onclick = e => {
-        if (e.target.closest('.x')) return delGroup(n);
         if (curG() === n || spinning) return;
         const order = skGroups();
         spinGroup(t, n, order.indexOf(n) > order.indexOf(curG()) ? 1 : -1);
       };
-      t.ondblclick = e => { if (!e.target.closest('.x')) editTab(t, n); };
+      t.ondblclick = () => editTab(t, n);
+      t.oncontextmenu = e => {
+        e.preventDefault(); e.stopPropagation();
+        const items = [{ label: '改名', icon: 'edit', run: () => editTab(t, n) }];
+        if (skGroups().length > 1) items.push({ label: '删除分组', icon: 'trash', danger: true, run: () => delGroup(n) });
+        openListMenu(e.clientX, e.clientY, t, items);
+      };
+      t.onpointerdown = e => holdTab(e, t, tabs);
     });
     $('.new', tabs).onclick = e => editTab(e.currentTarget, '');
+  };
+  /* 长按分组标签（按住 450ms 不动）= 拿起来左右拖着换位置：越过旁边标签的中线就跟它换，旁边的滑过去让位；
+   * 松手按新顺序存 config.stockGroups，这一下的 click 不算切分组。编辑态（拖的是整个模块）、只有一个分组时不管 */
+  const SK_HOLD = 450;
+  const holdTab = (e, t, tabs) => {
+    if (e.button !== 0 || editingTab || spinning || document.body.classList.contains('edit') || skGroups().length < 2) return;
+    const id = e.pointerId, x0 = e.clientX, y0 = e.clientY;
+    let on = false, lastX = x0, grab = 0, raf = 0;
+    const timer = setTimeout(() => {
+      on = true; tap = null;   // tap：全局「短按桌面 = 最小化窗口」，长按拖动不算
+      grab = x0 - t.getBoundingClientRect().left;
+      try { t.setPointerCapture(id); } catch {}
+      t.classList.add('lift'); tabs.classList.add('sorting');
+    }, SK_HOLD);
+    const follow = () => {
+      raf = 0;
+      t.style.transform = '';
+      const others = [...tabs.querySelectorAll('i[data-g]')].filter(x => x !== t);
+      const ref = others.find(x => { const r = x.getBoundingClientRect(); return lastX < r.left + r.width / 2; }) || $('.new', tabs);
+      if (t.nextElementSibling !== ref) {
+        // FLIP：记下换位前的位置，挪完 DOM 后让旁边的标签从旧位置滑过来
+        const before = new Map(others.map(x => [x, x.getBoundingClientRect().left]));
+        tabs.insertBefore(t, ref);
+        others.forEach(x => {
+          const d = before.get(x) - x.getBoundingClientRect().left;
+          if (d) x.animate([{ transform: `translateX(${d}px)` }, { transform: 'none' }], { duration: 180, easing: 'ease-out' });
+        });
+      }
+      t.style.transform = `translateX(${lastX - grab - t.getBoundingClientRect().left}px)`;
+    };
+    const move = ev => {
+      if (ev.pointerId !== id) return;
+      if (!on) { if (Math.hypot(ev.clientX - x0, ev.clientY - y0) > 6) end(ev); return; }   // 还没到时间就动了 = 普通点击 / 滚动
+      ev.preventDefault();
+      lastX = ev.clientX;
+      if (!raf) raf = requestAnimationFrame(follow);
+    };
+    const end = ev => {
+      if (ev.pointerId !== id) return;
+      clearTimeout(timer); cancelAnimationFrame(raf);
+      removeEventListener('pointermove', move, true);
+      removeEventListener('pointerup', end, true);
+      removeEventListener('pointercancel', end, true);
+      if (!on) return;
+      t.classList.remove('lift'); tabs.classList.remove('sorting');
+      t.style.transform = '';
+      const eat = ce => { ce.stopPropagation(); ce.preventDefault(); };
+      addEventListener('click', eat, { capture: true, once: true });
+      setTimeout(() => removeEventListener('click', eat, true), 0);
+      const order = [...tabs.querySelectorAll('i[data-g]')].map(x => x.dataset.g);
+      if (order.join('|') === skGroups().join('|')) return;
+      config.stockGroups = order;
+      config.stockWatch.forEach(it => skSetGrps(it, skGrps(it)));   // 每只股票的 g 也按新顺序排
+      fMain._sig = curG() + '|' + order.join('|');   // 标签已经是新顺序了，下次刷新不用整块重画
+      saveSoon(['stockGroups', 'stockWatch']);
+    };
+    addEventListener('pointermove', move, true);
+    addEventListener('pointerup', end, true);
+    addEventListener('pointercancel', end, true);
   };
   /* 切分组的转场：标题栏和分组标签不动（高亮立刻挪到点的分组），只有下面的股票列表像立方体一样转 90°，
    * 转法和时长跟点股票进详情一样。往右边的分组切 = 向左转（新列表在右侧面），往左切 = 向右转。
@@ -1366,7 +1463,7 @@ function mountStocks(body) {
     const pct = !pcts.length ? null : allAmt && buy ? pnl / buy * 100 : pcts.reduce((x, y) => x + y, 0) / pcts.length;
     const head = !pcts.length && !nAmt ? '' : `<div class="sk-simtot${Date.now() < simShowUntil ? ' show' : ''}">${nAmt ? `<span>总 <b>${skMoney(buy).replace(/^\+/, '')}</b></span>` : ''}<span>起伏 ${
       nAmt ? `<b class="${skCls(pnl)}">${skMoney(pnl)}</b>` : ''}${pct == null ? '' : `<b class="${skCls(pct)}">${nAmt ? '（' + skPct(pct) + '）' : skPct(pct)}</b>`}</span></div>`;
-    box.innerHTML = head + (list.length ? list.map(it => {
+    const html = head + (list.length ? list.map(it => {
         const q = quotes.get(it.c), sum = skSimSum(g, it.c, q && q.price);
         return `<div class="sk-row" data-c="${esc(it.c)}">
           <div class="nm"><b>${esc((q && q.name) || it.n || skCode(it))}</b><small><i class="mk mk-${it.m}">${SK_MKT[it.m]}</i>${esc(skCode(it))}${
@@ -1377,6 +1474,9 @@ function mountStocks(body) {
           <div class="chg ${q ? skCls(q.pct) : 'flat'}">${q ? skPct(q.pct) : '--'}</div>
           <div class="del" title="移出「${esc(g)}」">✕</div></div>`;
       }).join('') : '<div class="empty">这个分组还没有股票，点右上角 ＋ 添加</div>');
+    if (box._html === html) return;   // 15 秒刷新数据没变就不重画，免得一闪一闪
+    box._html = html;
+    box.innerHTML = html;
     box.querySelectorAll('.sk-row').forEach(r => r.onclick = e => {
       const it = config.stockWatch.find(x => x.c === r.dataset.c);
       if (!it) return;
@@ -1398,8 +1498,11 @@ function mountStocks(body) {
     el.classList.add('editing');
     el.innerHTML = `<input value="${esc(old)}" placeholder="分组名" maxlength="12">`;
     const inp = $('input', el);
-    inp.focus(); inp.select();
+    /* 先要键盘焦点、再聚焦输入框：双击 / 右键菜单点在标签上，不是点在输入框里，全局的 pointerdown 没替它要过焦点；
+     * 输入框先聚焦、窗口后拿到焦点的话输入法挂不上，只能打英文 */
     let done = false;
+    const go = () => { if (!done) { inp.focus(); inp.select(); } };
+    Promise.resolve(desk.kbFocus()).then(go, go);
     const finish = ok => {
       if (done) return;
       done = true; editingTab = false;
@@ -1417,25 +1520,20 @@ function mountStocks(body) {
       }
       renderMain();
     };
-    inp.onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter') finish(true); if (e.key === 'Escape') finish(false); };
+    inp.onkeydown = e => {
+      e.stopPropagation();
+      if (e.isComposing || e.keyCode === 229) return;   // 输入法还在组字：回车 / Esc 是给输入法的，不是提交
+      if (e.key === 'Enter') finish(true);
+      if (e.key === 'Escape') finish(false);
+    };
     inp.onblur = () => finish(true);
     inp.onclick = e => e.stopPropagation();
     inp.ondblclick = e => e.stopPropagation();
   };
-  /* 删分组：只剩一个分组时不能删（✕ 都不显示）。点 ✕ 后标签变红「再点删除」，3 秒内再点一次才删。
+  /* 删分组：右键分组标签 →「删除分组」（只剩一个分组时菜单里没有这项）。
    * 删掉后：这个分组的模拟买入一起删；只在这个分组里的股票从自选移除，同时在别的分组里的不受影响 */
-  let delArm = null, delTimer = null;
   const delGroup = n => {
     if (skGroups().length <= 1) return;
-    const tab = [...fMain.querySelectorAll('.sk-groups i[data-g]')].find(x => x.dataset.g === n);
-    if (delArm !== n) {
-      delArm = n; clearTimeout(delTimer);
-      fMain.querySelectorAll('.sk-groups i.arm').forEach(x => x.classList.remove('arm'));
-      if (tab) { tab.classList.add('arm'); const x = $('.x', tab); if (x) { x.textContent = '再点删除'; x.title = '只在这个分组里的股票会从自选移除'; } }
-      delTimer = setTimeout(() => { delArm = null; renderMain(); }, 3000);
-      return;
-    }
-    delArm = null; clearTimeout(delTimer);
     config.stockWatch = config.stockWatch.filter(it => { const l = skGrps(it).filter(x => x !== n); if (!l.length) return false; skSetGrps(it, l); return true; });
     config.stockGroups = skGroups().filter(x => x !== n);
     if (skSimAll()[n]) { const { [n]: _, ...rest } = skSimAll(); config.skSimG = rest; saveSoon(['skSimG']); }
@@ -1735,7 +1833,7 @@ function mountStocks(body) {
     loadQuotes();
     if (view === 'detail' && cur && (['min', '1m', '30m', '1h'].includes(tf) || tick % 4 === 0)) loadKline(true);
   }, 15 * 1000);
-  return () => { alive = false; clearInterval(timer); clearTimeout(upTimer); clearTimeout(wideTimer); clearTimeout(fullTimer); ro.disconnect(); editMo.disconnect(); removeEventListener('keydown', onKey); removeEventListener('pointerdown', closeGpop); if (chart) chart.destroy(); };
+  return () => { alive = false; cancelAnimationFrame(glassRaf); clearInterval(timer); clearTimeout(upTimer); clearTimeout(wideTimer); clearTimeout(fullTimer); ro.disconnect(); editMo.disconnect(); removeEventListener('keydown', onKey); removeEventListener('pointerdown', closeGpop); if (chart) chart.destroy(); };
 }
 
 /* ===================== 经济指标 =====================
@@ -3577,7 +3675,16 @@ function reportCaret() {
 document.addEventListener('selectionchange', reportCaret);
 
 /* ===================== 壁纸 ===================== */
-const setWall = u => { if (u) $('#wall').style.backgroundImage = `url("${u}")`; };
+// wallInfo：当前壁纸的原始尺寸，股票的「模糊壁纸」垫底要按它算 cover 的大小和偏移
+let wallInfo = null;
+const setWall = u => {
+  if (!u) return;
+  $('#wall').style.backgroundImage = `url("${u}")`;
+  document.documentElement.style.setProperty('--wall', `url("${u}")`);
+  const im = new Image();
+  im.onload = () => { wallInfo = { iw: im.naturalWidth, ih: im.naturalHeight, u }; };
+  im.src = u;
+};
 
 // 壁纸亮度网格（主进程算好的缩略灰度图），用来判断某块区域下面的壁纸是亮还是暗
 let luma = null;
