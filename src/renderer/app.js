@@ -396,6 +396,7 @@ const MENU_ICONS = {
   info:   svg('<circle cx="8" cy="8" r="6"/><path d="M8 7.2v4M8 4.9v.1"/>'),
   more:   svg('<circle cx="3.6" cy="8" r=".6" fill="currentColor"/><circle cx="8" cy="8" r=".6" fill="currentColor"/><circle cx="12.4" cy="8" r=".6" fill="currentColor"/>'),
   check:  svg('<rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="m5.2 8.2 2 2 3.8-4.2"/>'),
+  note:   svg('<path d="M4 2h5.2L12.5 5.3V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zM9 2v3.5h3.5M5.2 8.2h5.1M5.2 10.6h3.4"/>'),
   uncheck: svg('<rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5.5 8h5"/>'),
 };
 
@@ -474,7 +475,7 @@ function iconMenuItems(ic) {
   const isArc = !it.isDir && ARCHIVE.test(p), arcName = p.split('\\').pop().replace(ARCHIVE, '');
   return [
     { label: '打开', icon: 'open', bold: true, run: () => launchIcon(ic) },
-    isNotes && { label: '新建笔记', icon: 'newFolder', run: () => desk.launchWith(p, '--new-note').then(ok => ok || toast('没能启动笔记收纳', true)) },
+    isNotes && { label: '新建笔记', icon: 'note', run: () => desk.launchWith(p, '--new-note').then(ok => ok || toast('没能启动笔记收纳', true)) },
     it.kind === 'apps' && RUNNABLE.test(p) && { label: '以管理员身份运行', icon: 'shield', run: () => desk.runas(p) },
     { label: isLnk ? '打开文件所在的位置' : '在资源管理器中显示', icon: 'folder', run: () => desk.reveal(p) },
     it.kind === 'apps' && RUNNABLE.test(p) && { label: '卸载', icon: 'uninstall', danger: true, run: () => uninstallApp(p) },
