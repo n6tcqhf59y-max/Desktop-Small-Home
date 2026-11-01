@@ -30,6 +30,7 @@ const MODULES = {
   sports:  { name: '赛事',     emoji: '🏆', def: { x: 58, y: 43, w: 20, h: 50 }, min: [280, 260], mount: b => mountSports(b) },
   wallpaper: { name: '壁纸',   emoji: '🖼️', def: { x: 83, y: 60, w: 15.5, h: 34 }, min: [240, 200], mount: b => mountWallpaper(b) },
   tags:    { name: '标签',     emoji: '🏷️', def: { x: 18, y: 41, w: 18, h: 18 }, min: [220, 160], mount: b => mountTags(b) },
+  taskmgr: { name: '任务管理器', emoji: '🖥️', def: { x: 37.5, y: 41, w: 20, h: 52 }, min: [300, 380], mount: b => mountTaskmgr(b) },
 };
 const DEFAULT_LAYOUT = () => Object.fromEntries(Object.entries(MODULES).map(([k, m]) => [k, { ...m.def }]));
 
@@ -2705,6 +2706,223 @@ function mountSports(body) {
   return () => { alive = false; Object.values(timers).forEach(clearTimeout); spinOuter.dispose(); spinInner.dispose(); disposeCfg(); };
 }
 
+/* ===================== 任务管理器 =====================
+ * 上半部分四块：CPU / 内存（带最近一两分钟的走势线）、磁盘（每个盘一条）、网速（下载 / 上传两条线）；
+ * 下面两页（立方体转）：
+ *   打开的窗口 = 跟 Alt+Tab 差不多的列表，标题里就是打开的文件；资源管理器窗口显示完整文件夹路径。
+ *               点一行切过去，✕ 关窗口（跟点右上角一样，没保存的程序会自己问）
+ *   进程 = 按进程名合并（chrome ×30 算一行），列头点一下换排序，可搜索；「结束」要点两次确认，
+ *          系统关键进程和桌面小家自己不给结束
+ * 鼠标停在列表上时只更新数字、不重新排序，免得点到跳走的那一行。
+ * 数据在主进程采（src/sysmon.js），模块挂着才采；设置条：config.tmTheme 主题、config.tmRate 刷新间隔（毫秒） */
+const TM_TABS = [['win', '打开的窗口'], ['proc', '进程']];
+const TM_THEMES = [['glass', '玻璃'], ['dark', '深色']];
+const TM_RATES = [['1000', '1 秒'], ['2000', '2 秒'], ['5000', '5 秒']];
+const TM_SORTS = [['name', '名称'], ['cpu', 'CPU'], ['mem', '内存']];
+const TM_HIST = 60;
+const tmB = b => b >= 2 ** 30 ? (b / 2 ** 30).toFixed(b >= 100 * 2 ** 30 ? 0 : 1) + ' GB' : b >= 2 ** 20 ? Math.round(b / 2 ** 20) + ' MB' : Math.max(0, Math.round(b / 1024)) + ' KB';
+const tmPct = v => (v >= 10 ? Math.round(v) : v.toFixed(1)) + '%';
+const tmUp = s => { const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return d ? `${d}天${h}小时` : h ? `${h}小时${m}分` : `${m}分钟`; };
+// 窗口标题里像「报告.docx - Word」「main.py - VS Code」的，认作打开着一个文件
+const TM_FILE = /(^|[\s\\/●*])[^\\/:*?"<>|\s][^\\/:*?"<>|]*\.[a-z0-9]{1,6}(?=$|[\s\])*●-])/i;
+const sysListeners = new Set();
+desk.on('sys', r => sysListeners.forEach(f => f(r)));   // 只注册一次，模块重挂载时不会越积越多
+
+function mountTaskmgr(body) {
+  let alive = true, last = null, armed = null, armT = 0, q = '';
+  const hist = { cpu: [], mem: [], rx: [], tx: [] };
+  const tab = () => spPick((config.tabs || {}).taskmgr, TM_TABS, 'win');
+  const sortKey = () => spPick(config.tmSort, TM_SORTS, 'cpu');
+  const theme = () => spPick(config.tmTheme, TM_THEMES, 'glass');
+  const rate = () => +spPick(String(config.tmRate || ''), TM_RATES, '2000');
+  const tile = (k, lbl) => `<div class="tm-tile" data-k="${k}"><div class="lbl">${lbl}</div><div class="val">—</div><div class="sub"></div><canvas></canvas></div>`;
+  body.innerHTML = `<div class="tm-main">
+    <div class="sk-head"><span class="title">任务管理器</span><span class="time"></span><span class="tm-sys" title="打开系统的任务管理器">系统 ↗</span></div>
+    <div class="tm-stats">${tile('cpu', 'CPU')}${tile('mem', '内存')}
+      <div class="tm-tile" data-k="disk"><div class="lbl">磁盘</div><div class="tm-disks"></div></div>
+      ${tile('net', '网络')}</div>
+    <div class="nw-range">${TM_TABS.map(([v, n]) => `<i data-t="${v}">${n} <b></b></i>`).join('')}</div>
+    <div class="stage tm-stage"><div class="cube">
+      <div class="face tm-face" data-f="win"><ul class="list tm-list"></ul></div>
+      <div class="face tm-face" data-f="proc">
+        <div class="tm-cols"><input class="tm-q" placeholder="搜索进程" spellcheck="false">${TM_SORTS.map(([v, n]) => `<span data-s="${v}">${n}</span>`).join('')}</div>
+        <ul class="list tm-list"></ul></div>
+    </div></div></div>`;
+  const main = $('.tm-main', body);
+  const face = k => $(`.tm-face[data-f="${k}"]`, body);
+  const ulWin = $('.tm-list', face('win')), ulProc = $('.tm-list', face('proc'));
+  const spin = spinner($('.tm-stage', body), [face('win'), face('proc')]);
+  const { el: cfg, place: placeCfg, dispose: disposeCfg } = modCfg(body);
+
+  const show = (anim = true) => {
+    spin.turn(TM_TABS.findIndex(t => t[0] === tab()), anim);
+    main.querySelectorAll('.nw-range i').forEach(i => i.classList.toggle('on', i.dataset.t === tab()));
+    main.querySelectorAll('.tm-cols span').forEach(s => s.classList.toggle('on', s.dataset.s === sortKey()));
+  };
+  main.querySelectorAll('.nw-range i').forEach(i => i.onclick = () => {
+    if (i.dataset.t === tab()) return;
+    config.tabs = { ...(config.tabs || {}), taskmgr: i.dataset.t }; saveSoon(['tabs']); show();
+  });
+  main.querySelectorAll('.tm-cols span').forEach(s => s.onclick = () => { config.tmSort = s.dataset.s; saveSoon(['tmSort']); show(); renderProcs(true); });
+  $('.tm-q', main).oninput = e => { q = e.target.value.trim().toLowerCase(); renderProcs(true); };
+  $('.tm-sys', main).onclick = () => desk.sysTaskmgr();
+
+  const renderCfg = () => {
+    const seg = (key, opts, cur) => `<div class="ec-seg" data-key="${key}">${opts.map(([v, n]) => `<i data-v="${v}" class="${v === cur ? 'on' : ''}">${n}</i>`).join('')}</div>`;
+    cfg.innerHTML = `<span>主题</span>${seg('tmTheme', TM_THEMES, theme())}<span>刷新</span>${seg('tmRate', TM_RATES, String(rate()))}`;
+    cfg.querySelectorAll('.ec-seg i').forEach(i => i.onclick = () => {
+      const key = i.parentNode.dataset.key;
+      config[key] = key === 'tmRate' ? +i.dataset.v : i.dataset.v; saveSoon([key]);
+      renderCfg(); body.dataset.theme = theme();
+      if (key === 'tmRate') desk.sysWatch(rate());
+    });
+    placeCfg();
+  };
+
+  /* ---- 走势线：canvas 按实际像素画，最近 TM_HIST 个点，右端是最新 ---- */
+  const spark = (cv, series, max) => {
+    const w = cv.clientWidth, h = cv.clientHeight, dpr = devicePixelRatio || 1;
+    if (!w || !h) return;
+    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+    const g = cv.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+    series.forEach(([data, color]) => {
+      if (data.length < 2) return;
+      const x = i => w - (data.length - 1 - i) * (w / (TM_HIST - 1)), y = v => h - 1 - Math.min(1, v / max) * (h - 3);
+      g.beginPath(); data.forEach((v, i) => i ? g.lineTo(x(i), y(v)) : g.moveTo(x(i), y(v)));
+      g.strokeStyle = color; g.lineWidth = 1.5; g.lineJoin = 'round'; g.stroke();
+      g.lineTo(x(data.length - 1), h); g.lineTo(x(0), h); g.closePath();
+      const gr = g.createLinearGradient(0, 0, 0, h); gr.addColorStop(0, color + '55'); gr.addColorStop(1, color + '00');
+      g.fillStyle = gr; g.fill();
+    });
+  };
+  const hot = v => v >= 90 ? 'hot' : v >= 70 ? 'warm' : '';
+  const push = (a, v) => { a.push(v); if (a.length > TM_HIST) a.shift(); };
+
+  const renderStats = () => {
+    const r = last, T = k => $(`.tm-tile[data-k="${k}"]`, main);
+    $('.time', main).textContent = '开机 ' + tmUp(r.uptime);
+    const memPct = r.mem.used / r.mem.total * 100;
+    const set = (k, val, sub, cls) => { const t = T(k); $('.val', t).textContent = val; $('.val', t).className = 'val ' + (cls || ''); $('.sub', t).textContent = sub; };
+    set('cpu', tmPct(r.cpu), `${r.cores} 线程`, hot(r.cpu));
+    set('mem', tmPct(memPct), `${tmB(r.mem.used)} / ${tmB(r.mem.total)}`, hot(memPct));
+    set('net', r.net ? '↓ ' + tmB(r.net.rx) + '/s' : '—', r.net ? '↑ ' + tmB(r.net.tx) + '/s' : '');
+    spark($('canvas', T('cpu')), [[hist.cpu, '#7aa2ff']], 100);
+    spark($('canvas', T('mem')), [[hist.mem, '#c08cff']], 100);
+    spark($('canvas', T('net')), [[hist.rx, '#5fd38d'], [hist.tx, '#ffb35c']], Math.max(64 * 1024, ...hist.rx, ...hist.tx) * 1.15);
+    $('.tm-disks', main).innerHTML = r.disks.map(d => {
+      const p = (d.total - d.free) / d.total * 100;
+      return `<div class="tm-disk" title="${d.d} 已用 ${tmB(d.total - d.free)}，共 ${tmB(d.total)}"><span>${d.d}</span><i><b class="${hot(p)}" style="width:${p.toFixed(1)}%"></b></i><em>剩 ${tmB(d.free)}</em></div>`;
+    }).join('') || '<div class="sub">—</div>';
+  };
+
+  /* ---- 列表：按 key 复用行，只在内容变了时重写那一行；鼠标停在列表上时不重排 ---- */
+  const icons = new Map();   // exe 路径 → 图标 url（'' = 正在取 / 取不到）
+  const iconHtml = (exe, name) => `<span class="ic"><b>${esc((name || '?').slice(0, 1).toUpperCase())}</b>${exe && icons.get(exe) ? `<img src="${esc(icons.get(exe))}" alt="">` : ''}</span>`;
+  const wantIcon = exe => {
+    if (!exe || icons.has(exe)) return;
+    icons.set(exe, '');
+    desk.icon(exe).then(u => {
+      if (!alive || !u) return;
+      icons.set(exe, u);
+      body.querySelectorAll('.tm-row').forEach(el => { if (el._exe === exe) el._h = null; });   // 下一拍重画带图标
+      if (last) { renderWins(); renderProcs(); }
+    }).catch(() => {});
+  };
+  const sync = (ul, items, keyOf, html, force) => {
+    ul.querySelectorAll(':scope>.empty').forEach(e => e.remove());
+    const rows = new Map([...ul.querySelectorAll(':scope>.tm-row')].map(el => [el.dataset.key, el]));
+    let order = items;
+    if (!force && ul.matches(':hover')) {
+      const idx = new Map([...rows.keys()].map((k, i) => [k, i]));
+      order = [...items].sort((a, b) => (idx.get(keyOf(a)) ?? 1e9) - (idx.get(keyOf(b)) ?? 1e9));
+    }
+    const keep = new Set();
+    order.forEach((it, i) => {
+      const k = keyOf(it), h = html(it);
+      keep.add(k);
+      let el = rows.get(k);
+      if (!el) { el = document.createElement('li'); el.className = 'tm-row'; el.dataset.key = k; }
+      if (el._h !== h && el !== armed) { el._h = h; el.innerHTML = h; el.querySelectorAll('img').forEach(img => img.onerror = () => img.remove()); }
+      el._it = it; el._exe = it.exe;
+      wantIcon(it.exe);
+      if (ul.children[i] !== el) ul.insertBefore(el, ul.children[i] || null);
+    });
+    rows.forEach((el, k) => keep.has(k) || el.remove());
+  };
+  const groupOf = pid => last && last.procs && last.procs.find(g => g.pids.includes(pid));
+
+  const renderWins = () => {
+    const wins = last.wins;
+    $('.nw-range i[data-t="win"] b', main).textContent = wins.length;
+    if (!wins.length) { ulWin.innerHTML = '<div class="empty">没有打开的窗口</div>'; return; }
+    sync(ulWin, wins, w => w.h, w => {
+      const g = groupOf(w.pid), kind = w.folder ? '<em class="k fd">文件夹</em>' : TM_FILE.test(w.title) ? '<em class="k fl">文件</em>' : '';
+      return `${iconHtml(w.exe, w.app || w.title)}<div class="tx"><div class="t">${kind}${esc(w.title)}</div><div class="s">${w.min ? '<em class="min">已最小化</em>' : ''}${esc(w.folder || (g ? g.name : w.app))}</div></div>
+        <div class="num">${g ? `<b class="${hot(g.cpu)}">${tmPct(g.cpu)}</b><span>${tmB(g.mem)}</span>` : ''}</div>
+        <a class="act x" data-a="close" title="关闭这个窗口（跟点右上角 ✕ 一样）">✕</a>`;
+    });
+  };
+
+  const renderProcs = force => {
+    if (!last || !last.procs) { if (!ulProc.children.length) ulProc.innerHTML = '<div class="empty">正在读取进程…</div>'; return; }
+    const s = sortKey();
+    const list = last.procs.filter(p => !q || p.name.toLowerCase().includes(q))
+      .sort((a, b) => s === 'name' ? a.name.localeCompare(b.name) : (b[s] - a[s]) || a.name.localeCompare(b.name));
+    $('.nw-range i[data-t="proc"] b', main).textContent = last.procs.length;
+    if (!list.length) { ulProc.innerHTML = `<div class="empty">${q ? '没有匹配的进程' : '没有进程'}</div>`; return; }
+    sync(ulProc, list, p => p.name.toLowerCase(), p => `${iconHtml(p.exe, p.name)}<div class="tx"><div class="t">${esc(p.name)}${p.pids.length > 1 ? `<i class="n">×${p.pids.length}</i>` : ''}</div></div>
+        <div class="num"><b class="${hot(p.cpu)}">${tmPct(p.cpu)}</b><span>${tmB(p.mem)}</span></div>
+        ${p.lock ? '<a class="act lock" title="系统关键进程 / 桌面小家自己，不能在这里结束">🔒</a>' : '<a class="act kill" data-a="kill" title="结束这个进程（同名的全部）">结束</a>'}`, force);
+  };
+
+  /* ---- 点击 ---- */
+  const disarm = () => {
+    clearTimeout(armT);
+    if (!armed) return;
+    const el = armed; armed = null;
+    el.classList.remove('arm'); el._h = null;
+    const a = $('[data-a="kill"]', el); if (a) a.textContent = '结束';
+  };
+  const toast = (li, msg) => { const t = document.createElement('div'); t.className = 'tm-toast'; t.textContent = msg; li.closest('.tm-face').appendChild(t); setTimeout(() => t.remove(), 2600); };
+  ulWin.onclick = e => {
+    const li = e.target.closest('.tm-row'); if (!li) return;
+    if (e.target.closest('[data-a="close"]')) { desk.sysClose(li._it.h); li.classList.add('gone'); return; }
+    desk.sysFocus(li._it.h);
+  };
+  ulProc.onclick = async e => {
+    const li = e.target.closest('.tm-row'), a = e.target.closest('[data-a="kill"]');
+    if (!li || !a) return;
+    if (armed !== li) {   // 第一次点：变成红色「确认结束」，3 秒内再点才真结束
+      disarm(); armed = li; li.classList.add('arm'); a.textContent = '确认结束';
+      armT = setTimeout(disarm, 3000); return;
+    }
+    const it = li._it; disarm();
+    const r = await desk.sysKill(it.pids);
+    if (!alive) return;
+    if (r.fail && !r.ok) toast(li, `结束不了 ${it.name}：可能需要管理员权限`);
+    else if (r.fail) toast(li, `${it.name}：结束了 ${r.ok} 个，${r.fail} 个没权限`);
+    else li.classList.add('gone');
+  };
+
+  const onData = r => {
+    if (!alive) return;
+    last = r;
+    push(hist.cpu, r.cpu); push(hist.mem, r.mem.used / r.mem.total * 100);
+    if (r.net) { push(hist.rx, r.net.rx); push(hist.tx, r.net.tx); }
+    renderStats(); renderWins(); renderProcs();
+  };
+  sysListeners.add(onData);
+  ulWin.innerHTML = '<div class="empty">正在读取…</div>';
+  renderProcs();
+
+  body.dataset.theme = theme();
+  renderCfg();
+  show(false);
+  desk.sysWatch(rate());
+  return () => { alive = false; sysListeners.delete(onData); desk.sysWatch(0); disarm(); spin.dispose(); disposeCfg(); };
+}
+
 /* ===================== 壁纸 =====================
  * 当前壁纸预览 + 标题（点标题打开出处），按钮：上一张 / ♥ 收藏 / 换一张；下面一排最近的缩略图，点一下换回那张。
  * 来源 / 更换频率 / 自定义关键词在设置条（modCfg，编辑态出现）。
@@ -3444,14 +3662,18 @@ function mountTags(body) {
       const sel = getSelection();
       if (!sel.rangeCount || !tx.contains(sel.getRangeAt(0).commonAncestorContainer)) return;
       const range = sel.getRangeAt(0).cloneRange();
-      const has = [...tx.querySelectorAll('.tg-li')].some(li => range.intersectsNode(li));
+      // 选中的非空行都已有勾选框 → 只给「去掉」；否则（没有 / 只有一部分）→ 只给「添加」（添加会跳过已有的行）
+      const nLines = range.toString().split('\n').filter(s => s.trim()).length;
+      const nLi = [...tx.querySelectorAll('.tg-li')].filter(li => range.intersectsNode(li) && li.textContent.trim()).length;
+      const allChecked = nLi > 0 && nLi >= nLines;
       const run = add => () => {
         tx.focus();
         const s2 = getSelection(); s2.removeAllRanges(); s2.addRange(range);
         setChecks(tx, add);
       };
-      const items = [{ label: '添加勾选框', icon: 'check', run: run(true) }];
-      if (has) items.push({ label: '去掉勾选框', icon: 'uncheck', run: run(false) });
+      const items = [allChecked
+        ? { label: '去掉勾选框', icon: 'uncheck', run: run(false) }
+        : { label: '添加勾选框', icon: 'check', run: run(true) }];
       openListMenu(e.clientX, e.clientY, sh, items);
     });
     document.addEventListener('pointerdown', outside, true);

@@ -59,5 +59,10 @@ contextBridge.exposeInMainWorld('desk', {
   wpFav: call('wp:fav'),
   wpSet: call('wp:set'),
   wpOpen: call('wp:open'),
+  sysWatch: call('sys:watch'),
+  sysKill: call('sys:kill'),
+  sysFocus: call('sys:focus'),
+  sysClose: call('sys:close'),
+  sysTaskmgr: call('sys:taskmgr'),
   on: (ch, fn) => ipcRenderer.on(ch, (_e, ...a) => fn(...a)),
 });

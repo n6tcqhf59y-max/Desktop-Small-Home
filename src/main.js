@@ -737,6 +737,15 @@ ipcMain.handle('econ:quotes', (_e, items, oilLast) => data.econ(items || [], oil
 ipcMain.handle('econ:kline', (_e, item, tf, before) => data.econKline(item, tf, before));
 ipcMain.handle('econ:province', () => data.econProvince().catch(() => null));
 
+/* 任务管理器模块：采集在 src/sysmon.js，模块挂上时开、卸下时关；自己这几个进程不进窗口列表、不给结束 */
+const sysmon = require('./sysmon');
+const ownPids = () => new Set([process.pid, ...app.getAppMetrics().map(m => m.pid)]);
+ipcMain.handle('sys:watch', (_e, ms) => sysmon.watch(+ms || 0, r => send('sys', r), ownPids));
+ipcMain.handle('sys:kill', (_e, pids) => sysmon.kill(pids, ownPids()));
+ipcMain.handle('sys:focus', (_e, h) => sysmon.focusWindow(h));
+ipcMain.handle('sys:close', (_e, h) => sysmon.closeWindow(h));
+ipcMain.handle('sys:taskmgr', () => spawn('taskmgr.exe', [], { detached: true, stdio: 'ignore' }).unref());
+
 /* ================= 音乐沉浸模式 =================
  * 主进程负责三件事：① 常驻一个 PowerShell 读系统媒体会话（谁在放、是音乐还是视频）；
  * ② 回答「桌面前面有没有别的窗口挡着」；③ 给渲染进程的 getDisplayMedia 提供系统声音回环（频谱用） */
@@ -805,5 +814,5 @@ app.on('second-instance', () => {
   if (win && !win.isDestroyed()) placeOnDesktop();
 });
 app.on('before-quit', () => { quitting = true; });
-app.on('will-quit', () => { if (extractor) extractor.kill(); require('./volume').dispose(); });
+app.on('will-quit', () => { if (extractor) extractor.kill(); require('./volume').dispose(); require('./sysmon').dispose(); });
 app.on('window-all-closed', () => { if (quitting) app.quit(); });
