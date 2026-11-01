@@ -43,8 +43,9 @@ static class Program
         try { bmp = ToBitmap(hbmp); }
         finally { DeleteObject(hbmp); }
 
-        // 图标资源里没有 256 等标准大尺寸时，Shell 会把 32/48 的小图居中放进大画布，四周全透明，
-        // 显示出来就是一个很小的图标。这种情况直接从图标源文件按目标尺寸取最大帧；还不行就裁边放大。
+        // 图标资源里没有 256 等标准大尺寸时，Shell 会把 32/48 的小图居中放进大画布，外面再垫一圈
+        // 铺满画布的半透明方框底板（alpha ≤ 65 左右），显示出来就是一个很小的图标。
+        // 所以按 alpha > 128 判断图标本体大小，底板不算。这种情况直接从图标源文件按目标尺寸取最大帧；还不行就裁边放大。
         if (!thumb)
         {
             Rectangle box = OpaqueBox(bmp);
@@ -69,7 +70,7 @@ static class Program
         return true;
     }
 
-    // 不透明像素的包围盒（alpha > 8）
+    // 图标本体（alpha > 128）的包围盒；Shell 垫的半透明底板不算
     static Rectangle OpaqueBox(Bitmap bmp)
     {
         int w = bmp.Width, h = bmp.Height;
@@ -81,7 +82,7 @@ static class Program
         int x0 = w, y0 = h, x1 = -1, y1 = -1;
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)
-                if (buf[y * stride + x * 4 + 3] > 8)
+                if (buf[y * stride + x * 4 + 3] > 128)
                 {
                     if (x < x0) x0 = x; if (x > x1) x1 = x;
                     if (y < y0) y0 = y; if (y > y1) y1 = y;
@@ -92,6 +93,8 @@ static class Program
     // 把 box 区域等比放大到 size 画布的 ~88%，居中
     static Bitmap FitTo(Bitmap src, Rectangle box, int size)
     {
+        box.Inflate(2, 2);   // 本体按 alpha>128 算，边缘的抗锯齿像素留住
+        box.Intersect(new Rectangle(0, 0, src.Width, src.Height));
         float target = size * 0.88f;
         float k = target / Math.Max(box.Width, box.Height);
         int w = (int)Math.Round(box.Width * k), h = (int)Math.Round(box.Height * k);

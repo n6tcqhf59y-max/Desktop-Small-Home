@@ -123,7 +123,7 @@ function iconFor(p) {
     // 虚拟项（回收站空/满图标会变）不走磁盘缓存，每次重取，url 加时间戳防浏览器缓存
     const virt = isVirtual(p);
     let st; if (!virt) { try { st = fs.statSync(p); } catch { return ''; } }
-    const key = require('crypto').createHash('sha1').update('v2|' + (virt ? p : `${p}|${st.mtimeMs}|${st.size}`)).digest('hex');
+    const key = require('crypto').createHash('sha1').update('v3|' + (virt ? p : `${p}|${st.mtimeMs}|${st.size}`)).digest('hex');
     const out = path.join(ICON_DIR, key + '.png');
     const toUrl = () => 'file:///' + out.replace(/\\/g, '/') + (virt ? '?t=' + Date.now() : '');
     if (!virt && fs.existsSync(out)) return toUrl();
