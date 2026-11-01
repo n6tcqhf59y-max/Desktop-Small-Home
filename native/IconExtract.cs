@@ -39,12 +39,152 @@ static class Program
         int hr = fac.GetImage(new SIZE { cx = size, cy = size }, SIIGBF_BIGGERSIZEOK | (thumb ? 0 : SIIGBF_ICONONLY), out hbmp);
         Marshal.ReleaseComObject(fac);
         if (hr != 0 || hbmp == IntPtr.Zero) return false;
+        Bitmap bmp;
+        try { bmp = ToBitmap(hbmp); }
+        finally { DeleteObject(hbmp); }
+
+        // 图标资源里没有 256 等标准大尺寸时，Shell 会把 32/48 的小图居中放进大画布，四周全透明，
+        // 显示出来就是一个很小的图标。这种情况直接从图标源文件按目标尺寸取最大帧；还不行就裁边放大。
+        if (!thumb)
+        {
+            Rectangle box = OpaqueBox(bmp);
+            if (Math.Max(box.Width, box.Height) < size * 0.6)
+            {
+                Bitmap alt = null;
+                try { alt = FromIconSource(src, size); } catch { }
+                Rectangle abox = alt != null ? OpaqueBox(alt) : Rectangle.Empty;
+                if (alt != null && Math.Max(abox.Width, abox.Height) > Math.Max(box.Width, box.Height))
+                {
+                    bmp.Dispose(); bmp = alt; box = abox;
+                }
+                else if (alt != null) alt.Dispose();
+                if (Math.Max(box.Width, box.Height) < size * 0.6 && box.Width > 0)
+                {
+                    var up = FitTo(bmp, box, size);
+                    bmp.Dispose(); bmp = up;
+                }
+            }
+        }
+        using (bmp) bmp.Save(dst, ImageFormat.Png);
+        return true;
+    }
+
+    // 不透明像素的包围盒（alpha > 8）
+    static Rectangle OpaqueBox(Bitmap bmp)
+    {
+        int w = bmp.Width, h = bmp.Height;
+        var data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        var buf = new byte[Math.Abs(data.Stride) * h];
+        Marshal.Copy(data.Scan0, buf, 0, buf.Length);
+        int stride = Math.Abs(data.Stride);
+        bmp.UnlockBits(data);
+        int x0 = w, y0 = h, x1 = -1, y1 = -1;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+                if (buf[y * stride + x * 4 + 3] > 8)
+                {
+                    if (x < x0) x0 = x; if (x > x1) x1 = x;
+                    if (y < y0) y0 = y; if (y > y1) y1 = y;
+                }
+        return x1 < 0 ? Rectangle.Empty : new Rectangle(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+    }
+
+    // 把 box 区域等比放大到 size 画布的 ~88%，居中
+    static Bitmap FitTo(Bitmap src, Rectangle box, int size)
+    {
+        float target = size * 0.88f;
+        float k = target / Math.Max(box.Width, box.Height);
+        int w = (int)Math.Round(box.Width * k), h = (int)Math.Round(box.Height * k);
+        var dst = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(dst))
+        {
+            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+            g.DrawImage(src, new Rectangle((size - w) / 2, (size - h) / 2, w, h), box, GraphicsUnit.Pixel);
+        }
+        return dst;
+    }
+
+    // 找到图标源（.lnk 取 IconLocation，没有就取目标；其它文件取自身），按 size 取最合适的帧
+    static Bitmap FromIconSource(string src, int size)
+    {
+        string file = src; int index = 0;
+        if (src.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
+        {
+            var link = (IShellLinkW)new ShellLink();
+            ((IPersistFile)link).Load(src, 0);
+            var sb = new System.Text.StringBuilder(1024);
+            int idx;
+            link.GetIconLocation(sb, sb.Capacity, out idx);
+            if (sb.Length > 0) { file = sb.ToString(); index = idx; }
+            else
+            {
+                sb.Clear();
+                link.GetPath(sb, sb.Capacity, IntPtr.Zero, 0);
+                if (sb.Length == 0) return null;
+                file = sb.ToString(); index = 0;
+            }
+            Marshal.ReleaseComObject(link);
+        }
+        file = Environment.ExpandEnvironmentVariables(file);
+        if (!File.Exists(file)) return null;
+        var icons = new IntPtr[1]; var ids = new int[1];
+        uint n = PrivateExtractIcons(file, index, size, size, icons, ids, 1, 0);
+        if (n == 0 || n == 0xFFFFFFFF || icons[0] == IntPtr.Zero) return null;
         try
         {
-            using (var bmp = ToBitmap(hbmp)) bmp.Save(dst, ImageFormat.Png);
-            return true;
+            using (var ico = Icon.FromHandle(icons[0]))
+            {
+                var b = ico.ToBitmap();
+                var r = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+                using (var g = Graphics.FromImage(r))
+                {
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                    g.DrawImage(b, new Rectangle(0, 0, size, size));
+                }
+                b.Dispose();
+                return r;
+            }
         }
-        finally { DeleteObject(hbmp); }
+        finally { DestroyIcon(icons[0]); }
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern uint PrivateExtractIcons(string file, int index, int cx, int cy, IntPtr[] icons, int[] ids, uint n, uint flags);
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
+
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")] class ShellLink { }
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellLinkW
+    {
+        void GetPath([MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder file, int cch, IntPtr fd, int flags);
+        void GetIDList(out IntPtr ppidl);
+        void SetIDList(IntPtr pidl);
+        void GetDescription([MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder name, int cch);
+        void SetDescription(string name);
+        void GetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder dir, int cch);
+        void SetWorkingDirectory(string dir);
+        void GetArguments([MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder args, int cch);
+        void SetArguments(string args);
+        void GetHotkey(out short key);
+        void SetHotkey(short key);
+        void GetShowCmd(out int cmd);
+        void SetShowCmd(int cmd);
+        void GetIconLocation([MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder path, int cch, out int index);
+        void SetIconLocation(string path, int index);
+        void SetRelativePath(string path, int reserved);
+        void Resolve(IntPtr hwnd, int flags);
+        void SetPath(string file);
+    }
+    [ComImport, Guid("0000010b-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPersistFile
+    {
+        void GetClassID(out Guid id);
+        [PreserveSig] int IsDirty();
+        void Load([MarshalAs(UnmanagedType.LPWStr)] string file, int mode);
+        void Save([MarshalAs(UnmanagedType.LPWStr)] string file, bool remember);
+        void SaveCompleted([MarshalAs(UnmanagedType.LPWStr)] string file);
+        void GetCurFile([MarshalAs(UnmanagedType.LPWStr)] out string file);
     }
 
     // HBITMAP -> 保留 alpha 的 Bitmap（Image.FromHbitmap 会丢 alpha）
