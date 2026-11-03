@@ -815,6 +815,8 @@ let inboxTimer = null;
 function watchInbox() {
   try {
     fs.mkdirSync(INBOX, { recursive: true });
+    // 告诉推送方「我是能收件的版本」：gupiao 那边据此区分「没在运行」和「在运行但是旧版本，要重启」
+    fs.writeFileSync(path.join(INBOX, 'ready.json'), JSON.stringify({ pid: process.pid, at: Date.now() }));
     applySimPush();   // 没开的时候投进来的，启动时补上
     fs.watch(INBOX, (_ev, name) => {
       if (name && name !== 'sksim.json') return;   // 忽略 .tmp
