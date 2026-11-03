@@ -787,6 +787,43 @@ function setupLoopbackAudio() {
   });
 }
 
+/* ================= 外部推送模拟买入 =================
+ * gupiao 投资方案页面的「更新桌面小家价格」按钮：往 userData\inbox\sksim.json 投一个
+ * { group: '个人', items: { usFN: { p 买入价, a 金额, q 股数 }, ... } }。
+ * 读到就把这几只在该分组里的模拟买入整条替换（每只一笔），存配置、通知渲染层重画股票模块，然后删掉文件。
+ * 不让外部直接改 config.json：运行时配置在内存里，外部改了会被下一次 saveConfig 盖掉 */
+const INBOX = path.join(app.getPath('userData'), 'inbox');
+const SIM_PUSH = path.join(INBOX, 'sksim.json');
+function applySimPush() {
+  let j;
+  try { j = JSON.parse(fs.readFileSync(SIM_PUSH, 'utf8')); } catch { return; }   // 还没写完 / 没有文件
+  try { fs.unlinkSync(SIM_PUSH); } catch {}
+  if (!j || !j.group || !j.items) return;
+  const all = { ...(config.skSimG || {}) }, m = { ...(all[j.group] || {}) };
+  let id = Date.now();
+  for (const [c, v] of Object.entries(j.items)) {
+    const p = +v.p, a = +v.a, q = +v.q;
+    if (p > 0) m[c] = [{ id: id++, p, ...(a > 0 ? { a, q: q > 0 ? q : a / p } : {}) }];
+  }
+  all[j.group] = m;
+  config.skSimG = all;
+  saveConfig();
+  send('sksim-push', all);
+  log('[sksim-push]', j.group, Object.keys(j.items).join(','));
+}
+let inboxTimer = null;
+function watchInbox() {
+  try {
+    fs.mkdirSync(INBOX, { recursive: true });
+    applySimPush();   // 没开的时候投进来的，启动时补上
+    fs.watch(INBOX, (_ev, name) => {
+      if (name && name !== 'sksim.json') return;   // 忽略 .tmp
+      clearTimeout(inboxTimer);
+      inboxTimer = setTimeout(applySimPush, 150);
+    });
+  } catch (e) { log('[inbox] 监听失败', e.message); }
+}
+
 /* ================= 启动 ================= */
 app.whenReady().then(() => {
   healLoginItem();
@@ -799,6 +836,7 @@ app.whenReady().then(() => {
   createTray();
   require('./volume').init({ root: ROOT, log });   // 顶边停 2 秒弹音量条（全局，见 volume.js）
   watchDesktop();
+  watchInbox();
   setTimeout(wpAuto, 15000);
   setInterval(wpAuto, 5 * 60 * 1000);
   nookRunning().then(on => on && queryNook());   // 预取，免得第一次点文件夹等 PowerShell

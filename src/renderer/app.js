@@ -3986,4 +3986,13 @@ function debugInput() {
   desk.on('desktop-changed', () => { iconUrls.clear(); refreshDesktop(); });
   desk.on('wallpaper', u => { setWall(u); loadLuma(); });
   desk.on('edit', on => setEdit(on));
+  // gupiao 投资方案推送了新的模拟买入（见 main.js applySimPush）：换掉内存里的 skSimG，只重挂股票模块
+  desk.on('sksim-push', all => {
+    config.skSimG = all;
+    const el = deskEl.querySelector('.mod.stocks');
+    if (!el || !MODULES.stocks) return;
+    if (cleanups.stocks) cleanups.stocks();
+    cleanups.stocks = MODULES.stocks.mount($('.body', el));
+    toast('已按投资方案更新「个人」分组的模拟买入');
+  });
 })();
