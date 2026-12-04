@@ -396,6 +396,67 @@ body.edit .mod.active .size{display:block;position:absolute;bottom:8px;left:12px
 @keyframes liftIn{from{transform:scale(1)}}
 .icon .name{font-size:12px;line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-all}
 
+/* 收纳盒：每面右下角一个小盒子，点开后用同样的图标格子列出收纳里的内容 */
+.desk-foot{flex:none;height:34px;position:relative;display:flex;align-items:center;justify-content:center}
+.desk-foot .dots{height:34px;padding:0 108px}
+.store-box{position:absolute;right:0;top:50%;transform:translateY(-50%);display:flex;align-items:center;gap:6px;
+  padding:5px 14px;border-radius:9px;cursor:pointer;font-size:13px;line-height:1;font-style:normal;
+  color:rgba(255,255,255,.88);background:rgba(16,20,34,.42);border:1px solid rgba(255,255,255,.22);
+  transition:background .15s,color .15s,opacity .15s}
+.store-box .lab{font-weight:600}
+.store-box .n{font-variant-numeric:tabular-nums;min-width:1ch}
+.store-box:hover{color:#fff;background:rgba(255,255,255,.16)}
+.store-box.empty{opacity:.72}
+.store-box.empty:hover{opacity:1}
+/* 进出收纳：在每个切面里再套一层立方体，绕 X 轴从底下往上翻（和切「应用 / 桌面文件」的左右翻转不是同一轴向）。
+   时长和曲线仍用 0.85s cubic-bezier(.6,0,.25,1)。外层面不再自己画玻璃（改到 .store-face 上），这样翻的是整块面板。 */
+.mod.desktop>.body>.stage>.cube>.face{background:none;border:none;box-shadow:none;backdrop-filter:none;padding:0;border-radius:0}
+.store-stage{flex:1;min-height:0;position:relative;perspective:calc(var(--store-half,600px) * 4)}
+.store-cube{position:absolute;inset:0;transform-style:preserve-3d;
+  transform:translateZ(calc(var(--store-half,600px) * -1)) rotateX(var(--store-rot,0deg));
+  transition:transform .85s cubic-bezier(.6,0,.25,1)}
+.store-face{position:absolute;inset:0;display:flex;flex-direction:column;backface-visibility:hidden;
+  border-radius:28px;padding:16px 14px 8px;
+  background:none;backdrop-filter:none;isolation:isolate;
+  border:1px solid rgba(255,255,255,.28);
+  box-shadow:0 24px 60px rgba(0,0,0,.30),inset 0 1px 0 rgba(255,255,255,.35),inset 0 -1px 0 rgba(255,255,255,.06)}
+/* 毛玻璃不能再用 backdrop-filter：P5 已证明它在静止的 3D 层里会闪；但 P5 的 .flat 又会让进入 3D 的那一瞬
+   backdrop-filter 直接失效，面板先变成不模糊的透明再翻转（P8）。改成和股票一样，在面里垫一张对齐好的模糊壁纸，
+   3D 翻转过程中模糊还在；静止时仍然压平，避免把 P5 的闪缝带回来。::before 比面大 40px，clip-path 再切回圆角。 */
+.store-face::before{content:"";position:absolute;inset:-40px;z-index:-1;pointer-events:none;clip-path:inset(40px round 28px);
+  background:linear-gradient(160deg,rgba(255,255,255,.16),rgba(255,255,255,.03) 45%),linear-gradient(rgba(16,20,34,.34),rgba(16,20,34,.34)),var(--wall) var(--gx,0) var(--gy,0)/var(--gw,cover) var(--gh,auto) no-repeat;
+  filter:blur(30px) saturate(170%) brightness(.8)}
+.store-face.store-out{transform:rotateX(0deg) translateZ(var(--store-half,600px))}
+.store-face.store-in{transform:rotateX(-90deg) translateZ(var(--store-half,600px))}
+.store-face:not(.front){pointer-events:none}
+/* 停在某一面时把收纳立方体压平：3D 层里的 backdrop-filter 在某些位置会沿面边缘一闪一闪，只在翻转过程中需要 3D */
+.store-stage.flat{perspective:none}
+.store-stage.flat .store-cube{transform:none;transform-style:flat;transition:none}
+.store-stage.flat .store-face{transform:none}
+.store-stage.flat .store-face:not(.front){visibility:hidden}
+.store-view{flex:1;min-height:0}
+.store-head{flex:none;display:flex;align-items:center;justify-content:center;position:relative;height:32px;margin:0 0 8px}
+.store-head .back{position:absolute;left:0;font-size:13px;padding:5px 14px;border-radius:9px;cursor:pointer;
+  color:rgba(255,255,255,.88);background:rgba(16,20,34,.42);border:1px solid rgba(255,255,255,.22)}
+.store-head .back:hover{color:#fff;background:rgba(255,255,255,.16)}
+.store-head .title{font-size:15px;font-weight:600;padding:0;border-radius:0;
+  background:none;color:#fff;letter-spacing:.06em;text-shadow:var(--shadow)}
+.store-view .pager{flex:1;min-height:0}
+.store-view .dots{flex:none;height:18px}
+
+/* 其它模块若给面换了主题，收纳盒跟着配色走（桌面图标模块本身仍是默认玻璃） */
+[data-theme="paper"] .store-box{color:#1d1d1f;background:rgba(0,0,0,.06);border-color:rgba(0,0,0,.1)}
+[data-theme="paper"] .store-box:hover{background:rgba(0,0,0,.12)}
+[data-theme="paper"] .store-head .back{color:rgba(0,0,0,.7)}
+[data-theme="paper"] .store-head .back:hover{background:rgba(0,0,0,.08);color:#000}
+[data-theme="paper"] .store-head .n{color:rgba(0,0,0,.5)}
+[data-theme="paper"] .desk-foot .dots i{background:rgba(0,0,0,.25)}
+[data-theme="paper"] .desk-foot .dots i.on{background:#1d1d1f}
+[data-theme="ink"] .store-box{background:none;border-color:#2b2b2e;border-radius:4px}
+[data-theme="ink"] .store-box:hover{border-color:#f5a623;color:#f5a623}
+[data-theme="ink"] .store-head .back:hover{color:#f5a623;background:none}
+[data-theme="dark"] .store-box{background:#23262e;border-color:rgba(255,255,255,.1)}
+
 /* 桌面图标模块：顶部分段按钮 + 立方体（两个面各是一块毛玻璃面板） */
 .mod.desktop::before{display:none}
 .mod.desktop>.body{padding:0;overflow:visible;text-shadow:var(--shadow)}
@@ -498,6 +559,14 @@ body.edit #editBar{transform:translate(-50%,0)}
 #toast.show{opacity:1;transform:translate(-50%,0)}
 #toast.bad{border-color:rgba(255,110,115,.7)}
 
+/* 图标悬停：距离自动收纳的剩余时间 */
+#store-tip{position:fixed;z-index:280;left:0;top:0;padding:6px 10px;border-radius:9px;
+  font-size:12px;line-height:1.3;font-variant-numeric:tabular-nums;white-space:nowrap;
+  color:#fff;background:rgba(16,20,34,.78);backdrop-filter:blur(24px) saturate(160%);
+  border:1px solid rgba(255,255,255,.22);box-shadow:0 8px 24px rgba(0,0,0,.32);
+  pointer-events:none;opacity:0;visibility:hidden;transition:opacity .12s}
+#store-tip.show{opacity:1;visibility:visible}
+
 /* ================= 股票：自选列表 / 详情 K 线 / 搜索，立方体三个面 ================= */
 .mod.stocks::before{display:none}
 .mod.stocks>.body{padding:0;overflow:visible}
@@ -583,15 +652,6 @@ body.edit #editBar{transform:translate(-50%,0)}
 .sk-btn[hidden]{display:none}
 .sk-gsel{font:inherit;font-size:11.5px;color:#fff;background:rgba(0,0,0,.3);border:1px solid rgba(255,255,255,.2);border-radius:6px;padding:1px 4px;outline:none;cursor:pointer;max-width:90px}
 .sk-gsel option{background:#2a2f3a;color:#fff}
-.sk-simbar .grp{position:relative}
-.sk-gbtn{max-width:120px;overflow:hidden;text-overflow:ellipsis}
-.sk-gpop{position:absolute;right:0;top:calc(100% + 4px);z-index:5;min-width:110px;max-height:180px;overflow-y:auto;padding:4px;border-radius:8px;
-  background:rgba(34,38,50,.97);border:1px solid rgba(255,255,255,.16);box-shadow:0 8px 24px rgba(0,0,0,.4)}
-.sk-gpop[hidden]{display:none}
-.sk-gpop i{display:flex;align-items:center;gap:6px;font-style:normal;padding:4px 8px;border-radius:6px;cursor:pointer;white-space:nowrap;color:rgba(255,255,255,.8)}
-.sk-gpop i:hover{background:rgba(255,255,255,.1)}
-.sk-gpop i b{width:12px;color:#7aa2ff;visibility:hidden}
-.sk-gpop i.on b{visibility:visible} .sk-gpop i.on{color:#fff}
 /* 切分组时只有列表转：外层 .sk-lwrap 临时搭个小立方体 .sk-lcube，两个列表当正面 / 侧面 */
 .sk-lwrap{flex:1;min-height:0;position:relative;display:flex;flex-direction:column;margin:0 -6px}
 .sk-lwrap>.sk-list{margin:0}

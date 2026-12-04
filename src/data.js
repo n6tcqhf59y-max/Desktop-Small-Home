@@ -568,13 +568,104 @@ function txTime(s, hm) {
 const TX_COUNT = { day: 800, week: 2000, month: 2000 };
 const ymd = t => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 
+/** 比特币比币安早。BTCUSDT 日线从 2017-08-17 才有，周线 / 月线也到此为止。
+ * 更早的价格用 blockchain.com 的全市场日均价：创世块是 2009-01-03，但当天到 2010-08-17 都是 0（还没有交易所成交），
+ * 第一天有市价是 2010-08-18（0.07 美元），日线就从这天起。2014-09-17 起改用 Yahoo BTC-USD 的日 K，补上高低价；
+ * Yahoo 没有的日子用前一日收盘当开盘，高低取开收。周线 / 月线按币安的桶合成（周一 00:00 UTC、每月 1 日 00:00 UTC）。
+ * 和币安第一根撞在同一周 / 同一月的，开盘用那一周 / 那一月的开头，收盘仍用币安，避免接缝上两根、也避免从月中跳价。
+ * 只补 BTC 对美元稳定币；分钟线仍然只有币安。2017 之前没有同一口径的成交量，那些 K 线的量是 0。 */
+const BTC_USD = /^BTC(USDT|USDC|FDUSD|USD)$/;
+const utcDay = t => { const d = new Date(t); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()); };
+const utcWeek = t => { const d = new Date(t); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - (d.getUTCDay() + 6) % 7); };
+const utcMonth = t => { const d = new Date(t); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1); };
+
+let btcDailyPromise = null;
+function btcDailyHistory() {
+  if (!btcDailyPromise) btcDailyPromise = loadBtcDaily().catch(err => { btcDailyPromise = null; throw err; });
+  return btcDailyPromise;
+}
+// Electron 的网络栈会带上系统语言 Accept-Language: zh-CN，blockchain.info 对这个值直接 400
+// （Unknown language），失败如果被吃掉，图就还是停在币安的 2017 年。这里改走 Node 直连，并显式要英文。
+const BTC_GET = { timeout: 15000, node: true, headers: { 'Accept-Language': 'en' } };
+async function loadBtcDaily() {
+  const chainTxt = await get('https://api.blockchain.info/charts/market-price?timespan=all&format=json&sampled=false', BTC_GET);
+  const yahooByDay = new Map();
+  try {
+    // period2 取到币安上线前一天；这段有真正的开高低收
+    const yj = JSON.parse(await get('https://query1.finance.yahoo.com/v8/finance/chart/BTC-USD?period1=1410912000&period2=1502928000&interval=1d', BTC_GET));
+    const res = yj.chart.result[0], ts = res.timestamp || [], q = res.indicators.quote[0];
+    for (let i = 0; i < ts.length; i++) {
+      const o = q.open[i], h = q.high[i], l = q.low[i], c = q.close[i];
+      if (![o, h, l, c].every(Number.isFinite) || !(c > 0)) continue;
+      // Yahoo 的成交量和币安不是同一口径（差了几个数量级），接上之后会把后面的量柱压没，这里只取价格
+      yahooByDay.set(utcDay(ts[i] * 1000), { o, h, l, c, v: 0 });
+    }
+  } catch {}
+  const bars = [];
+  let prev = null;
+  for (const p of JSON.parse(chainTxt).values || []) {
+    const t = p.x * 1000, y = yahooByDay.get(t);
+    if (y) { bars.push({ t, o: y.o, h: y.h, l: y.l, c: y.c, v: y.v }); prev = y.c; continue; }
+    if (!(p.y > 0)) continue;
+    const c = p.y, o = prev == null ? c : prev;
+    bars.push({ t, o, h: Math.max(o, c), l: Math.min(o, c), c, v: 0 });
+    prev = c;
+  }
+  return bars;
+}
+function aggregateUtc(days, tf) {
+  if (tf === '1d') return days;
+  const key = tf === '1w' ? utcWeek : utcMonth, out = [];
+  for (const b of days) {
+    const t = key(b.t), last = out[out.length - 1];
+    if (last && last.t === t) { last.h = Math.max(last.h, b.h); last.l = Math.min(last.l, b.l); last.c = b.c; last.v += b.v; }
+    else out.push({ t, o: b.o, h: b.h, l: b.l, c: b.c, v: b.v });
+  }
+  return out;
+}
+const btcTfCache = new Map();
+function btcEarlyBars(tf) {
+  if (!btcTfCache.has(tf)) {
+    const p = btcDailyHistory().then(days => aggregateUtc(days, tf));
+    btcTfCache.set(tf, p);
+    p.catch(() => { if (btcTfCache.get(tf) === p) btcTfCache.delete(tf); });
+  }
+  return btcTfCache.get(tf);
+}
+
 /** before：只要这个时间戳之前的 K 线（翻历史用），不传就是最新的一页。
  * 返回值里 more = 前面可能还有（这一页取满了） */
 async function kline(item, tf, before) {
   if (item.m === 'crypto') {
     const iv = BINANCE_TF[tf] || '1d', limit = 1000;
     const j = JSON.parse(await get(`https://data-api.binance.vision/api/v3/klines?symbol=${item.c}&interval=${iv}&limit=${limit}${before ? '&endTime=' + (before - 1) : ''}`));
-    return { tf, line: false, more: j.length >= limit, bars: j.map(k => ({ t: k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5] })) };
+    let bars = j.map(k => ({ t: k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5] }));
+    let more = j.length >= limit;
+    // 币安这一页没取满，说明已经顶到上线日。BTC 再往前接 2010 年起的日线
+    if (!more && BTC_USD.test(item.c) && (tf === '1d' || tf === '1w' || tf === '1M')) {
+      try {
+        const full = await btcEarlyBars(tf);
+        const cut = bars[0] ? bars[0].t : (before || Infinity);
+        // 周 / 月的第一根币安 K 线从月中、周中才开始，把上线前几天并进去：开盘用月初 / 周一，收盘仍用币安
+        if (tf !== '1d' && bars[0]) {
+          const same = full.find(b => b.t === bars[0].t);
+          if (same) {
+            const b = bars[0];
+            bars[0] = { t: b.t, o: same.o, h: Math.max(same.h, b.h), l: Math.min(same.l, b.l), c: b.c, v: b.v };
+          }
+        }
+        const early = full.filter(b => b.t < cut);
+        const room = limit - bars.length, slice = early.slice(-room);
+        if (slice.length) { more = early.length > slice.length; bars = slice.concat(bars); }
+      } catch (e) {
+        try {
+          const fs = require('fs'), path = require('path'), { app } = require('electron');
+          fs.appendFileSync(path.join(app.getPath('userData'), 'desk.log'),
+            `${new Date().toLocaleString('zh-CN', { hour12: false })} [btc] 2010 年之前的行情没接上：${e.message}\n`);
+        } catch {}
+      }
+    }
+    return { tf, line: false, more, bars };
   }
   let code = item.c;
   if (item.m === 'us') {
@@ -616,7 +707,8 @@ async function kline(item, tf, before) {
 
 /* 新闻在 news.js */
 
-// 虚拟币走币安公开行情 data-api.binance.vision（国内可直连，api.binance.com 会 451），见上面股票部分
+// 虚拟币走币安公开行情 data-api.binance.vision（国内可直连，api.binance.com 会 451）。
+// BTC 的日 / 周 / 月在币安上线日（2017-08）之前，改接 2010-08-18 起的历史，见 kline()。
 
 /* ---------------- 经济指标 ----------------
  * 指标项 = { s: 来源, c: 代码, g?: 油品 }：

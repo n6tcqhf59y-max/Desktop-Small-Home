@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, screen, shell, nativeImage, Tray, Menu, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, shell, nativeImage, Tray, Menu, clipboard, powerMonitor } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { spawn, execFile } = require('child_process');
@@ -36,11 +36,13 @@ function saveConfig() {
 /* ================= 桌面文件 ================= */
 const DESKTOP_DIRS = [app.getPath('desktop'), path.join(process.env.PUBLIC || 'C:\\Users\\Public', 'Desktop')];
 const SKIP = new Set(['desktop.ini', 'thumbs.db']);
-const APP_EXT = new Set(['.lnk', '.url', '.exe', '.appref-ms']);
+// 裸 .exe 归到「桌面文件」（安装包等）；进「应用」的是快捷方式 / .url / ClickOnce
+const APP_EXT = new Set(['.lnk', '.url', '.appref-ms']);
 
 function classify(full, isDir) {
   if (isDir) return 'files';
   const ext = path.extname(full).toLowerCase();
+  if (ext === '.exe') return 'files';
   if (!APP_EXT.has(ext)) return 'files';
   if (ext === '.lnk') {
     // 指向文件夹/文档的快捷方式归到文件模块
@@ -86,8 +88,177 @@ function listDesktop() {
       items.push({ path: full, name: displayName(d.name, kind), kind, isDir: d.isDirectory() });
     }
   }
+  return applyStoreBox(items);
+}
+/* ================= 收纳盒：按「真正在用电脑」的累计时长自动收起久未打开的图标 =================
+ * 应用超过 140 小时、文件超过 70 小时没用过（从桌面小家打开算一次使用）就进该面的收纳盒。
+ * 只在有键鼠操作时累加；锁屏、睡眠、关机、以及超过 3 分钟没有任何输入都不计，
+ * 免得电脑挂一整夜把额度耗掉，出差关机的那些天也不计。
+ * 状态写在 userData/config.json 的 storeBox，不进项目目录。 */
+const STORE_LIMIT_MS = { apps: 140 * 3600 * 1000, files: 70 * 3600 * 1000 };
+const IDLE_LIMIT_SEC = 180;
+const USE_TICK_MS = 15000;
+
+function ensureStoreBox() {
+  if (!config.storeBox || typeof config.storeBox !== 'object') {
+    config.storeBox = { useMs: 0, lastUsed: {}, stored: { apps: [], files: [] } };
+  } else {
+    if (typeof config.storeBox.useMs !== 'number' || !isFinite(config.storeBox.useMs) || config.storeBox.useMs < 0)
+      config.storeBox.useMs = 0;
+    if (!config.storeBox.lastUsed || typeof config.storeBox.lastUsed !== 'object') config.storeBox.lastUsed = {};
+    if (!config.storeBox.stored || typeof config.storeBox.stored !== 'object') config.storeBox.stored = { apps: [], files: [] };
+    if (!Array.isArray(config.storeBox.stored.apps)) config.storeBox.stored.apps = [];
+    if (!Array.isArray(config.storeBox.stored.files)) config.storeBox.stored.files = [];
+  }
+  return config.storeBox;
+}
+
+let saveBoxTimer = null;
+function saveStoreSoon() {
+  clearTimeout(saveBoxTimer);
+  saveBoxTimer = setTimeout(() => { saveBoxTimer = null; saveConfig(); }, 800);
+}
+function saveStoreNow() {
+  clearTimeout(saveBoxTimer);
+  saveBoxTimer = null;
+  saveConfig();
+}
+
+function applyStoreBox(items) {
+  const sb = ensureStoreBox();
+  const alive = new Set(items.map(i => i.path));
+  let dirty = false;
+  for (const p of Object.keys(sb.lastUsed)) {
+    if (!alive.has(p)) { delete sb.lastUsed[p]; dirty = true; }
+  }
+  for (const kind of ['apps', 'files']) {
+    const before = sb.stored[kind] || [];
+    const next = before.filter(p => alive.has(p));
+    if (next.length !== before.length) { sb.stored[kind] = next; dirty = true; }
+  }
+  const useMs = sb.useMs;
+  for (const it of items) {
+    if (it.virtual) { it.stored = false; continue; }
+    if (!Object.prototype.hasOwnProperty.call(sb.lastUsed, it.path)) {
+      sb.lastUsed[it.path] = useMs;   // 第一次见到：从现在起给满额宽限，避免一启用就把旧图标全收走
+      dirty = true;
+    }
+    const manual = (sb.stored[it.kind] || []).includes(it.path);
+    const unused = useMs - sb.lastUsed[it.path];
+    const limit = STORE_LIMIT_MS[it.kind] || STORE_LIMIT_MS.files;
+    it.stored = !!(manual || unused > limit);
+  }
+  if (dirty) saveStoreSoon();
   return items;
 }
+
+function markUsed(p) {
+  if (!p || isVirtual(p)) return;
+  const sb = ensureStoreBox();
+  sb.lastUsed[p] = sb.useMs;
+  for (const kind of ['apps', 'files']) {
+    const arr = sb.stored[kind] || [];
+    if (arr.includes(p)) sb.stored[kind] = arr.filter(x => x !== p);
+  }
+  saveStoreNow();
+}
+
+function remapStoreBoxPath(from, to) {
+  if (!from || !to || from === to || !config.storeBox) return;
+  const sb = config.storeBox;
+  let dirty = false;
+  if (Object.prototype.hasOwnProperty.call(sb.lastUsed || {}, from)) {
+    if (!Object.prototype.hasOwnProperty.call(sb.lastUsed, to)) sb.lastUsed[to] = sb.lastUsed[from];
+    delete sb.lastUsed[from];
+    dirty = true;
+  }
+  for (const kind of ['apps', 'files']) {
+    const arr = (sb.stored && sb.stored[kind]) || [];
+    if (arr.includes(from)) {
+      sb.stored[kind] = arr.map(x => x === from ? to : x).filter((x, i, a) => a.indexOf(x) === i);
+      dirty = true;
+    }
+  }
+  if (dirty) saveStoreNow();
+}
+
+function storePathsOf(p) { return (Array.isArray(p) ? p : [p]).filter(x => typeof x === 'string'); }
+
+let useSuspended = false;
+let lastUseSample = 0;
+let unsavedUseMs = 0;
+let lastStoredSig = '';
+
+function computerInUse() {
+  if (useSuspended) return false;
+  try {
+    return powerMonitor.getSystemIdleState(IDLE_LIMIT_SEC) === 'active';
+  } catch {
+    try { return powerMonitor.getSystemIdleTime() < IDLE_LIMIT_SEC; } catch { return false; }
+  }
+}
+
+function tickUse() {
+  const now = Date.now();
+  const dt = now - lastUseSample;
+  lastUseSample = now;
+  if (dt <= 0 || !computerInUse()) return;
+  // 漏掉的心跳（睡眠没报到、进程卡住）最多只记 3 个间隔，避免一次补上好几个小时
+  const add = Math.min(dt, USE_TICK_MS * 3);
+  const sb = ensureStoreBox();
+  sb.useMs += add;
+  unsavedUseMs += add;
+  if (unsavedUseMs >= 60000) {
+    unsavedUseMs = 0;
+    saveStoreSoon();
+    emitStoreIfChanged();
+  }
+}
+
+function emitStoreIfChanged() {
+  try {
+    const sig = listDesktop().filter(i => i.stored).map(i => i.path).sort().join('|');
+    if (sig !== lastStoredSig) {
+      lastStoredSig = sig;
+      send('store-changed');
+    }
+  } catch (e) { log('[storeBox]', e && e.message || e); }
+}
+
+function currentUseMs() {
+  const sb = ensureStoreBox();
+  if (!lastUseSample || !computerInUse()) return sb.useMs;
+  const extra = Math.min(Math.max(0, Date.now() - lastUseSample), USE_TICK_MS * 3);
+  return sb.useMs + extra;
+}
+
+function remainFor(p) {
+  if (!p || isVirtual(p)) return null;
+  const it = listDesktop().find(i => i.path === p);
+  if (!it || it.virtual || it.stored) return null;
+  const sb = ensureStoreBox();
+  const last = sb.lastUsed[it.path];
+  if (typeof last !== 'number' || !isFinite(last)) return null;
+  const limit = STORE_LIMIT_MS[it.kind] || STORE_LIMIT_MS.files;
+  return { remainMs: Math.max(0, Math.round(limit - (currentUseMs() - last))), limitMs: limit };
+}
+
+function startUseClock() {
+  ensureStoreBox();
+  lastUseSample = Date.now();
+  try {
+    lastStoredSig = listDesktop().filter(i => i.stored).map(i => i.path).sort().join('|');
+  } catch (e) { log('[storeBox] init', e && e.message || e); }
+  setInterval(tickUse, USE_TICK_MS);
+  try {
+    powerMonitor.on('suspend', () => { useSuspended = true; });
+    powerMonitor.on('resume', () => { useSuspended = false; lastUseSample = Date.now(); });
+    powerMonitor.on('lock-screen', () => { lastUseSample = Date.now(); });
+    powerMonitor.on('unlock-screen', () => { lastUseSample = Date.now(); });
+  } catch (e) { log('[storeBox] powerMonitor', e && e.message || e); }
+}
+
+
 
 /* 图标：交给常驻的 IconExtract.exe 取 128px 带透明通道的图标，缓存成 png。
  * （Electron 的 createThumbnailFromPath 对 .lnk 会丢 alpha 变黑块；getFileIcon 最大 32px 会糊） */
@@ -356,7 +527,13 @@ ipcMain.handle('config:get', () => config);
 // 输入调试：userData 里放一个 debug-input 文件就打开，渲染进程把鼠标事件落到 desk.log（排查「点不动」用）
 ipcMain.handle('debug:input', () => fs.existsSync(path.join(app.getPath('userData'), 'debug-input')));
 ipcMain.handle('debug:log', (_e, s) => log('[input]', String(s).slice(0, 500)));
-ipcMain.handle('config:set', (_e, patch) => { Object.assign(config, patch); saveConfig(); });
+ipcMain.handle('config:set', (_e, patch) => {
+  if (patch && Object.prototype.hasOwnProperty.call(patch, 'storeBox')) {
+    patch = { ...patch };
+    delete patch.storeBox;   // 收纳状态只由主进程写，避免渲染进程回写把累计时长冲掉
+  }
+  Object.assign(config, patch); saveConfig();
+});
 ipcMain.handle('desktop:list', () => listDesktop());
 ipcMain.handle('desktop:icon', (_e, p) => iconFor(p));
 ipcMain.handle('desktop:open', (_e, p) => openItem(p));
@@ -444,6 +621,7 @@ async function openFolder(dir) {
   } catch { return shell.openPath(dir); }
 }
 function openItem(p) {
+  markUsed(p);
   if (isVirtual(p)) {
     try { require('./embed').allowForeground(); } catch {}
     spawn('explorer.exe', [p], { detached: true, stdio: 'ignore' }).unref();
@@ -475,6 +653,32 @@ ipcMain.handle('desktop:emptyBin', () => new Promise(res => {
 /* ---- 自绘右键菜单的各项动作 ---- */
 // 只接受桌面目录下的路径，渲染进程传别的路径一律拒绝
 const onDesktop = p => typeof p === 'string' && DESKTOP_DIRS.some(d => path.dirname(p).toLowerCase() === d.toLowerCase());
+function storeItems(p) {
+  const sb = ensureStoreBox();
+  const byPath = new Map(listDesktop().map(i => [i.path, i]));
+  let n = 0;
+  for (const x of storePathsOf(p)) {
+    if (!onDesktop(x)) continue;
+    const it = byPath.get(x);
+    if (!it || it.virtual) continue;
+    const arr = sb.stored[it.kind] || (sb.stored[it.kind] = []);
+    if (!arr.includes(x)) { arr.push(x); n++; }
+  }
+  if (n) saveStoreNow();
+  return n;
+}
+function restoreItems(p) {
+  let n = 0;
+  for (const x of storePathsOf(p)) {
+    if (isVirtual(x) || !onDesktop(x)) continue;
+    markUsed(x);
+    n++;
+  }
+  return n;
+}
+ipcMain.handle('desktop:store', (_e, p) => storeItems(p));
+ipcMain.handle('desktop:restore', (_e, p) => restoreItems(p));
+ipcMain.handle('desktop:storeRemain', (_e, p) => remainFor(p));
 const errText = e => (e && (e.code === 'EPERM' || e.code === 'EACCES')) ? '没有权限（公共桌面的图标要管理员权限）'
   : (e && e.code === 'EBUSY') ? '文件正被占用' : (e && e.message) || '操作失败';
 
@@ -485,10 +689,11 @@ ipcMain.handle('desktop:launchWith', (_e, p, arg) => {
     const l = shell.readShortcutLink(p);
     const args = (l.args || '').match(/"[^"]*"|\S+/g) || [];
     spawn(l.target, [...args.map(a => a.replace(/^"|"$/g, '')), arg], { cwd: l.cwd || path.dirname(l.target), detached: true, stdio: 'ignore' }).unref();
+    markUsed(p);
     return true;
   } catch (e) { log('[launchWith]', e.message); return false; }
 });
-ipcMain.handle('desktop:runas', (_e, p) => { if (onDesktop(p)) shellMenu('--verb', 'runas', p); });
+ipcMain.handle('desktop:runas', (_e, p) => { if (onDesktop(p)) { markUsed(p); shellMenu('--verb', 'runas', p); } });
 ipcMain.handle('desktop:props', (_e, p) => { if (onDesktop(p) || isVirtual(p)) shellMenu('--verb', 'properties', p); });
 // p 可以是单个路径或路径数组（多选）
 const asList = p => (Array.isArray(p) ? p : [p]).filter(onDesktop);
@@ -565,7 +770,7 @@ ipcMain.handle('desktop:rename', (_e, p, name, keepExt) => {
   if (dest === p) return { ok: true, path: p };
   // 只改大小写时 Windows 认为目标已存在，要放行
   if (dest.toLowerCase() !== p.toLowerCase() && fs.existsSync(dest)) return { error: '已有同名文件' };
-  try { fs.renameSync(p, dest); return { ok: true, path: dest }; } catch (e) { return { error: errText(e) }; }
+  try { fs.renameSync(p, dest); remapStoreBoxPath(p, dest); return { ok: true, path: dest }; } catch (e) { return { error: errText(e) }; }
 });
 /* ---- 空白处右键「新建」：只建在个人桌面里 ----
  * Office 文件不能建 0 字节（打开会报损坏），所以按资源管理器的做法复制 HKCR\.ext\*\ShellNew 里登记的模板（装了 Office / WPS 才有） */
@@ -830,13 +1035,14 @@ function watchInbox() {
 app.whenReady().then(() => {
   healLoginItem();
   loadConfig();
+  startUseClock();
   newsData.init(app.getPath('userData'));
   sports.init(app.getPath('userData'));
   createWindow();
   setupLoopbackAudio();
   startMediaWatch();
   createTray();
-  require('./volume').init({ root: ROOT, log });   // 顶边停 2 秒弹音量条（全局，见 volume.js）
+  require('./volume').init({ root: ROOT, log });   // 长按鼠标中键弹水瓶音量（全局，见 volume.js）
   watchDesktop();
   watchInbox();
   setTimeout(wpAuto, 15000);
@@ -853,6 +1059,6 @@ app.on('second-instance', () => {
   send('edit', false);
   if (win && !win.isDestroyed()) placeOnDesktop();
 });
-app.on('before-quit', () => { quitting = true; });
+app.on('before-quit', () => { quitting = true; saveStoreNow(); });
 app.on('will-quit', () => { if (extractor) extractor.kill(); require('./volume').dispose(); require('./sysmon').dispose(); });
 app.on('window-all-closed', () => { if (quitting) app.quit(); });

@@ -1,7 +1,9 @@
-/* ================= 顶边水瓶音量（全局） =================
- * 鼠标路过任意屏幕最上沿的正中间那一段 → 一只装着水的玻璃瓶从屏幕顶边正中探出瓶底（能看见里面的水）。
- * 鼠标在瓶底上停 0.5 秒（或直接点一下）→ 整只瓶子滑下来，瓶里的水位就是音量：在瓶上按住上下拖，水面跟到哪；滚轮微调。
- * 瓶里不放数字和图标，只有水。探出来没人碰，过一会儿缩回去。瓶子在鼠标离开一会儿、或点别处后缩回屏幕上沿。
+/* ================= 水瓶音量（全局） =================
+ * 在任何地方长按鼠标中键（滚轮按下去）→ 一只装着水的玻璃瓶从鼠标所在屏幕的顶边正中滑下来，瓶里的水位就是音量。
+ * 瓶子出来以后：滚轮在哪滚都调音量（一格 2%，滚轮被 native/MouseHook.exe 吞掉，不会滚到下面的程序）；
+ * 也可以在瓶上按住左键上下拖，水面跟到哪。瓶里不放数字和图标，只有水。
+ * 松开中键后一段时间没碰（没滚、没悬停、没拖），或点了别处，瓶子缩回屏幕上沿。
+ * 中键普通点击 / 中键拖动 / 全屏游戏时，MouseHook 原样放行，不影响原来的用法。
  *
  * 几个关键决定：
  * - 桌面主窗口嵌在 Progman 底下，盖不到别的程序上面，所以这是独立的置顶小窗，
@@ -18,14 +20,8 @@ const { BrowserWindow, ipcMain, screen, desktopCapturer } = require('electron');
 const path = require('path');
 const { spawn } = require('child_process');
 
-const PEEK_LIFE = 1500;    // 瓶底探出来多久没人点就缩回去（鼠标停在瓶底上不算）
-const PEEK_READY = 150;    // 探出来多久之后才能点（之前还在往下弹，点击穿透）
-const DWELL_MS = 500;      // 鼠标在瓶底上停这么久就自动整只滑下来，不用点
-// 没有按时间的冷却：缩回去之后，鼠标只要离开过顶边再碰到，就马上再探出来（armed）
-const ZONE_HALF = 150;     // 只有屏幕顶边正中间左右各这么宽（DIP）的一段能触发，瓶子固定从屏幕正中探出来
-const NEAR_TOP = 140;      // 鼠标离屏幕顶这么近就先把这块屏幕截好，碰到顶边时不用再等截图
-const GRAB_FRESH = 2500;   // 预截的图多久算旧，旧了在靠近顶边时重截
-const LEAVE_MS = 700;      // 鼠标离开瓶子多久收起
+const LEAVE_MS = 1500;     // 中键松开后，多久没碰瓶子（没滚、没悬停、没拖）就收起
+const WHEEL_STEP = .02;    // 滚轮一格调多少
 const MARGIN = 24;         // 瓶子四周的「仍算在上面」的余量
 const PAD = 40;            // 截图比窗口四周多截一圈，折射往外偏的采样还有真像素
 
@@ -40,7 +36,7 @@ const LAYOUT = { W, H, PANEL, PEEK, PEEK_HOVER, INSET };
 let ROOT, log = () => {};
 let win = null, loaded = null;
 let mode = 'idle';          // idle | peek | panel | closing
-let modeT = 0, armed = true, place = null, lastInside = 0, overSince = 0;
+let modeT = 0, place = null, lastInside = 0, midHeld = false;
 
 /* ---------- VolumeCtl 常驻进程 ---------- */
 let ctl = null, waiters = [], state = { v: 0, muted: false };
@@ -101,8 +97,7 @@ function placeFor(cursor) {
   const disp = screen.getDisplayNearestPoint(cursor), db = disp.bounds;
   return { disp, bounds: { x: Math.round(db.x + db.width / 2 - W / 2), y: db.y, width: W, height: H } };
 }
-// 截整块屏幕（慢，100~200ms）。截好的图先存着，碰到顶边时按窗口位置裁一块（快）
-let grab = null, grabbing = null;
+// 截整块屏幕（100~200ms）。必须在窗口藏着的时候截，截不到自己
 async function grabDisplay(disp) {
   try {
     const sf = disp.scaleFactor, db = disp.bounds;
@@ -113,10 +108,6 @@ async function grabDisplay(disp) {
     // thumbnailSize 只是上限，实际返回的尺寸要按真值换算
     return { id: disp.id, sf, db, img: src.thumbnail, k: src.thumbnail.getSize().width / want.width, t: Date.now() };
   } catch (e) { log('[volume] 截图失败', e.message); return null; }
-}
-function prefetch(disp) {
-  if (grabbing || (grab && grab.id === disp.id && Date.now() - grab.t < GRAB_FRESH)) return;
-  grabbing = grabDisplay(disp).then(g => (grab = g || grab, g)).finally(() => { grabbing = null; });
 }
 // 返回 { url, org:[x,y], size:[w,h] }：org/size 是截图在「窗口物理像素坐标系」里的位置和大小
 function cropFor(g, bounds) {
@@ -152,17 +143,13 @@ function createWin() {
 }
 const send = (ch, ...a) => { if (win && !win.isDestroyed()) win.webContents.send(ch, ...a); };
 
-// 1) 路过顶边：探出瓶底
-async function spawnPeek(cursor) {
+// 1) 中键长按：先摆到屏幕顶边正中（页面从 peek 起步），紧接着整只滑下来
+async function summon(cursor) {
   mode = 'peek';
   if (!win || win.isDestroyed()) createWin();
+  if (win.isVisible()) win.hide();   // 上一只还在收的路上：先藏起来再截图，不然截到自己
   place = placeFor(cursor);
-  // 用靠近顶边时预截好的图；没有（鼠标是瞬间甩上来的）才现截。音量先用上次的值，回头再刷新
-  let g = grab;
-  if (!g || g.id !== place.disp.id || Date.now() - g.t > GRAB_FRESH * 2) {
-    if (grabbing) await grabbing;
-    g = grab && grab.id === place.disp.id ? grab : await grabDisplay(place.disp);
-  }
+  const g = await grabDisplay(place.disp);   // 音量先用上次的值，回头再刷新
   await loaded;
   if (mode !== 'peek' || !win || win.isDestroyed()) return;
   let bg = null;
@@ -172,12 +159,14 @@ async function spawnPeek(cursor) {
   clickable(false);
   win.setBounds(place.bounds);
   win.showInactive();
+  raise();
   win.setBounds(place.bounds);   // 跨不同缩放的屏幕时第一次 setBounds 会按旧屏的 DPI 算，再设一次校正
-  modeT = Date.now(); overSince = 0;
+  modeT = Date.now();
   startLoop();
+  openPanel();
 }
 
-// 2) 在瓶底上停够 DWELL_MS（或点了瓶底）：整只滑下来
+// 2) 整只滑下来
 function openPanel() {
   mode = 'panel'; modeT = lastInside = Date.now();
   drag = false; hover = null;
@@ -189,6 +178,7 @@ function openPanel() {
 // 3) 收场：缩回屏幕上沿
 function finish(ch, ms) {
   mode = 'closing';
+  hookCmd('capture 0');
   stopLoop();
   clickable(false);
   send(ch);
@@ -216,29 +206,22 @@ function sendUi(extra) { send('vol:ui', { hover, drag, ...extra }); }
 function levelAt(ry) { return Math.max(0, Math.min(1, Math.round((PANEL.y + PANEL.h - INSET - ry) / (PANEL.h - INSET * 2) * 100) / 100)); }
 const relX = rx => Math.max(0, Math.min(1, (rx - PANEL.x) / PANEL.w));   // 水花落点
 
+// 别的置顶窗口（被激活后）会盖住我们：重新声明最高置顶层级并 moveTop
+function raise() {
+  if (!win || win.isDestroyed()) return;
+  win.setAlwaysOnTop(true, 'screen-saver', 1);
+  win.moveTop();
+}
+let lastRaise = 0;
 function loop() {
   if (!win || win.isDestroyed()) return;
   const c = screen.getCursorScreenPoint(), b = win.getBounds();
   const p = { x: c.x - b.x, y: c.y - b.y };
   const now = Date.now();
+  if (now - lastRaise > 300) { lastRaise = now; raise(); }
   const down = leftDown(), press = down && !wasDown, release = !down && wasDown;
   wasDown = down;
 
-  if (mode === 'peek') {
-    // 能点的就是露出来的那截瓶底（悬停时它会再往下探 PEEK_HOVER，判定区一开始就算上）
-    const ready = now - modeT >= PEEK_READY;
-    const over = ready && p.x >= PANEL.x && p.x < PANEL.x + PANEL.w && p.y >= -2 && p.y < PEEK + PEEK_HOVER;
-    clickable(over);
-    const h = over ? 'peek' : null;
-    if (h !== hover) { hover = h; sendUi({}); }
-    if (press && over) return openPanel();
-    // 停留计时：移开就清零，回来重新算
-    if (!over) overSince = 0;
-    else if (!overSince) overSince = now;
-    else if (now - overSince >= DWELL_MS && !down) return openPanel();
-    if (!over && now - modeT > PEEK_LIFE) finish('vol:retract', 380);
-    return;
-  }
   if (mode !== 'panel') return;
 
   const onPanel = inRect(p, PANEL);
@@ -258,35 +241,65 @@ function loop() {
   if (target !== hover) { hover = target; sendUi({}); }
 
   const near = p.x >= PANEL.x - MARGIN && p.x <= PANEL.x + PANEL.w + MARGIN && p.y >= -MARGIN && p.y <= PANEL.y + PANEL.h + MARGIN;
-  if (near || drag) lastInside = now;
+  if (near || drag || midHeld) lastInside = now;
   else if (now - lastInside > LEAVE_MS) return finish('vol:hide', 420);
 
   // 每秒同步一次，键盘音量键 / 别处改了音量也能跟上
   if (!drag && ++pollN % 60 === 0) cmd('get').then(s => { if (mode === 'panel' && !drag) sendUi({ state: s }); });
 }
 
-/* ---------- 平时：等鼠标路过顶边 ---------- */
-function tick() {
-  const p = screen.getCursorScreenPoint();
-  const disp = screen.getDisplayNearestPoint(p), top = disp.bounds.y;
-  const inZone = Math.abs(p.x - (disp.bounds.x + disp.bounds.width / 2)) <= ZONE_HALF;
-  const atTop = p.y <= top + 1 && inZone;
-  if (!atTop) armed = true;                       // 离开过顶边，下次碰到就能再探出来
-  if (mode !== 'idle') return;
-  if (p.y <= top + NEAR_TOP && Math.abs(p.x - (disp.bounds.x + disp.bounds.width / 2)) <= ZONE_HALF + 200) prefetch(disp);   // 窗口藏着才截，截不到自己
-  if (atTop && armed && !leftDown()) { armed = false; spawnPeek(p); }   // 按着左键（拖窗口去顶边吸附）不算
+/* ---------- 平时：等 MouseHook 报中键长按 ---------- */
+// 滚 n 格（向上为正，高精度滚轮会有小数）
+function wheel(n) {
+  if (mode !== 'peek' && mode !== 'panel') return;
+  lastInside = Date.now();
+  state = { v: Math.max(0, Math.min(1, Math.round((state.v + n * WHEEL_STEP) * 100) / 100)), muted: false };
+  setVolume(state.v);
+  if (mode === 'panel') sendUi({ state });
 }
 
+let hookProc = null, hookRetry = 0;
+function hookCmd(s) { if (hookProc && hookProc.stdin.writable) hookProc.stdin.write(s + '\n'); }
+function startHook() {
+  const proc = hookProc = spawn(path.join(ROOT, 'native', 'MouseHook.exe'), [], { windowsHide: true });
+  let buf = '';
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', d => {
+    buf += d;
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+      if (line === 'hold') {
+        midHeld = true; lastInside = Date.now();
+        if (mode === 'idle' || mode === 'closing') summon(screen.getCursorScreenPoint());
+      } else if (line === 'up') {
+        midHeld = false; lastInside = Date.now();
+        if (mode === 'idle') hookCmd('capture 0');   // 瓶子没出来（比如截图还没好就被收了）：别一直吞滚轮
+      } else if (line.startsWith('wheel ')) wheel(+line.slice(6) || 0);
+      else if (line) log('[volume] hook', line);
+    }
+  });
+  proc.on('error', e => log('[volume] MouseHook 启动失败', e.message));
+  proc.on('exit', code => {
+    if (hookProc !== proc) return;
+    hookProc = null;
+    if (disposed) return;
+    log('[volume] MouseHook 退出', code);
+    if (++hookRetry <= 5) setTimeout(startHook, 2000);   // 意外退出就重启，最多 5 次
+  });
+}
+
+let disposed = false;
 function init(opts) {
   ROOT = opts.root; log = opts.log || log;
-  // 滚轮页面收得到就用（一格 2%）；收不到也不影响拖动
-  ipcMain.handle('vol:wheel', (_e, dir) => {
-    if (mode !== 'panel') return;
-    state = { v: Math.max(0, Math.min(1, Math.round((state.v + (dir > 0 ? .02 : -.02)) * 100) / 100)), muted: false };
-    setVolume(state.v); sendUi({ state });
-  });
-  setInterval(tick, 40);
+  // 页面收到的滚轮（MouseHook 没跑起来时的兜底）
+  ipcMain.handle('vol:wheel', (_e, dir) => { if (mode === 'panel') wheel(dir > 0 ? 1 : -1); });
+  startHook();
 }
-function dispose() { if (ctl) { const c = ctl; ctl = null; c.kill(); } }
+function dispose() {
+  disposed = true;
+  if (ctl) { const c = ctl; ctl = null; c.kill(); }
+  if (hookProc) { const h = hookProc; hookProc = null; h.kill(); }
+}
 
 module.exports = { init, dispose };

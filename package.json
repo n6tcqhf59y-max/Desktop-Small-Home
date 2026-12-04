@@ -9,7 +9,8 @@
     "brand": "node scripts/brand-dev-exe.js --force",
     "start": "electron .",
     "dev": "electron . --window",
-    "build:menu": "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe /nologo /target:winexe /out:native\\ShellMenu.exe native\\ShellMenu.cs"
+    "build:menu": "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe /nologo /target:winexe /out:native\\ShellMenu.exe native\\ShellMenu.cs",
+    "build:hook": "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe /nologo /target:exe /out:native\\MouseHook.exe native\\MouseHook.cs"
   },
   "devDependencies": {
     "electron": "^44.5.1",

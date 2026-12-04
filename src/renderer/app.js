@@ -21,18 +21,20 @@ function saveSoon(keys) {
  * def：默认位置尺寸，单位是屏幕百分比（换分辨率不乱）
  * min：最小像素尺寸 */
 const MODULES = {
-  clock:   { name: '翻页时钟', emoji: '🕐', def: { x: 25, y: 6, w: 50, h: 34 }, min: [320, 140], mount: b => mountClock(b) },
-  desktop: { name: '桌面图标', emoji: '🧩', def: { x: 18, y: 60, w: 64, h: 34 }, min: [300, 200], mount: b => mountDesktop(b) },
-  weather: { name: '天气',     emoji: '⛅', def: { x: 1.5, y: 3, w: 24, h: 40 }, min: [300, 260], mount: b => mountWeather(b) },
-  stocks:  { name: '股票',     emoji: '📈', def: { x: 76.5, y: 3, w: 22, h: 40 }, min: [300, 320], mount: b => mountStocks(b) },
+  clock:   { name: '翻页时钟', emoji: '🕐', def: { x: 25, y: 22.22222222222222, w: 50, h: 33.998842592592595 }, min: [320, 140], mount: b => mountClock(b) },
+  desktop: { name: '桌面图标', emoji: '🧩', def: { x: 17.1875, y: 59.25925925925925, w: 63.99963378906251, h: 33.998842592592595 }, min: [300, 200], mount: b => mountDesktop(b) },
+  weather: { name: '天气',     emoji: '⛅', def: { x: 1.4990234375, y: 2.9991319444444446, w: 18.0322265625, h: 54.40827546296296 }, min: [300, 260], mount: b => mountWeather(b) },
+  stocks:  { name: '股票',     emoji: '📈', def: { x: 82.8125, y: 1.8518518518518516, w: 15.6866455078125, h: 50 }, min: [300, 320], mount: b => mountStocks(b) },
   news:    { name: '新闻',     emoji: '📰', def: { x: 80.5, y: 43, w: 18, h: 50 }, min: [260, 220], mount: b => mountNews(b) },
-  econ:    { name: '经济指标', emoji: '💹', def: { x: 1.5, y: 46, w: 15.5, h: 48 }, min: [240, 200], mount: b => mountEcon(b) },
-  sports:  { name: '赛事',     emoji: '🏆', def: { x: 58, y: 43, w: 20, h: 50 }, min: [280, 260], mount: b => mountSports(b) },
-  wallpaper: { name: '壁纸',   emoji: '🖼️', def: { x: 83, y: 60, w: 15.5, h: 34 }, min: [240, 200], mount: b => mountWallpaper(b) },
-  tags:    { name: '标签',     emoji: '🏷️', def: { x: 18, y: 41, w: 18, h: 18 }, min: [220, 160], mount: b => mountTags(b) },
-  taskmgr: { name: '任务管理器', emoji: '🖥️', def: { x: 37.5, y: 41, w: 20, h: 52 }, min: [300, 380], mount: b => mountTaskmgr(b) },
+  econ:    { name: '经济指标', emoji: '💹', def: { x: 38.28125, y: 3.7037037037037033, w: 22.65625, h: 20.37037037037037 }, min: [240, 200], mount: b => mountEcon(b) },
+  sports:  { name: '赛事',     emoji: '🏆', def: { x: 20.3125, y: 1.8518518518518516, w: 14.0625, h: 59.25925925925925 }, min: [280, 260], mount: b => mountSports(b) },
+  wallpaper: { name: '壁纸',   emoji: '🖼️', def: { x: 82.8125, y: 59.25925925925925, w: 15.4998779296875, h: 33.998842592592595 }, min: [240, 200], mount: b => mountWallpaper(b) },
+  tags:    { name: '标签',     emoji: '🏷️', def: { x: 66.40625, y: 1.8518518518518516, w: 15.625, h: 59.25925925925925 }, min: [220, 160], mount: b => mountTags(b) },
+  taskmgr: { name: '任务管理器', emoji: '🖥️', def: { x: 1.5625, y: 59.25925925925925, w: 14.84375, h: 35.18518518518518 }, min: [300, 380], mount: b => mountTaskmgr(b) },
 };
-const DEFAULT_LAYOUT = () => Object.fromEntries(Object.entries(MODULES).map(([k, m]) => [k, { ...m.def }]));
+// 默认出现在桌面上的模块及叠放顺序（「恢复默认布局」和首次启动用）。新闻不在当前默认里，可从添加面板再放上来。
+const DEFAULT_LAYOUT_KEYS = ["clock","weather","desktop","stocks","econ","wallpaper","sports","tags","taskmgr"];
+const DEFAULT_LAYOUT = () => Object.fromEntries(DEFAULT_LAYOUT_KEYS.map(k => [k, { ...MODULES[k].def }]));
 
 /* ===================== 渲染模块 ===================== */
 const deskEl = $('#desk');
@@ -61,6 +63,8 @@ const place = (el, p) => Object.assign(el.style, { left: p.x + '%', top: p.y + '
 let desktopItems = null;
 const iconUrls = new Map();
 const iconViews = {};   // kind -> 重绘函数
+const storeViews = {};  // kind -> { open, close, isOpen }
+let pendingFocus = null; // 从收纳打开后翻到它所在页并选中
 
 async function refreshDesktop() {
   desktopItems = await desk.listDesktop();
@@ -107,15 +111,106 @@ function ordered(kind) {
 // 图标按格子分页显示（像手机桌面），不要滚动条：滚轮 / 点圆点翻页，拖图标到左右边缘自动翻页
 const CELL_W = 92, CELL_H = 104;
 
+const STORE_BOX_SVG = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5.5h11v7a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z"/><path d="M2.5 5.5 4.1 2.8h7.8L13.5 5.5M6.2 8.5h3.6"/></svg>`;
+
+function visibleItems(kind) { return ordered(kind).filter(i => !i.stored); }
+function storedItems(kind) { return ordered(kind).filter(i => i.stored); }
+// 把外面的新顺序写回完整顺序，收纳里的项仍留在原来的相对位置，放出来时不跑到末尾
+function mergeVisibleOrder(full, visible) {
+  const vis = new Set(visible);
+  const q = visible.slice();
+  const next = full.map(p => vis.has(p) ? q.shift() : p);
+  return q.length ? next.concat(q) : next;
+}
+
+function formatRemain(ms) {
+  if (ms < 0) ms = 0;
+  const s = Math.floor(ms / 1000);
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const parts = [];
+  if (d) parts.push(d + '天');
+  if (d || h) parts.push(h + '小时');
+  if (d || h || m) parts.push(m + '分');
+  parts.push(sec + '秒');
+  return '剩余：' + parts.join('');
+}
+
+let storeTipEl = null, storeTipTimer = null, storeTipIcon = null;
+function ensureStoreTip() {
+  if (storeTipEl) return storeTipEl;
+  storeTipEl = document.createElement('div');
+  storeTipEl.id = 'store-tip';
+  document.body.appendChild(storeTipEl);
+  return storeTipEl;
+}
+function placeStoreTip(icon) {
+  const tip = ensureStoreTip();
+  const r = icon.getBoundingClientRect();
+  const tw = tip.offsetWidth, th = tip.offsetHeight;
+  let left = r.left + r.width / 2 - tw / 2;
+  let top = r.top - th - 8;
+  if (top < 8) top = r.bottom + 8;
+  left = Math.max(8, Math.min(left, innerWidth - tw - 8));
+  tip.style.left = left + 'px';
+  tip.style.top = top + 'px';
+}
+async function refreshStoreTip() {
+  const icon = storeTipIcon;
+  if (!icon || !icon._it) return hideStoreTip();
+  const r = await desk.storeRemain(icon._it.path);
+  if (storeTipIcon !== icon) return;
+  if (!r || typeof r.remainMs !== 'number') { hideStoreTip(); return; }
+  const tip = ensureStoreTip();
+  tip.textContent = formatRemain(r.remainMs);
+  tip.classList.add('show');
+  placeStoreTip(icon);
+}
+function showStoreTip(el) {
+  if (storeTipIcon === el) return;
+  hideStoreTip();
+  storeTipIcon = el;
+  refreshStoreTip();
+  storeTipTimer = setInterval(refreshStoreTip, 1000);
+}
+function hideStoreTip() {
+  clearInterval(storeTipTimer);
+  storeTipTimer = null;
+  storeTipIcon = null;
+  if (storeTipEl) storeTipEl.classList.remove('show');
+}
+
 function mountIcons(body, kind) {
-  body.innerHTML = `<div class="pager"><div class="track"></div></div><div class="dots"></div>`;
-  const pager = $('.pager', body), track = $('.track', body), dots = $('.dots', body);
+  body.innerHTML = `<div class="store-stage"><div class="store-cube">
+      <div class="store-face store-out front">
+        <div class="pager"><div class="track"></div></div>
+        <div class="desk-foot"><div class="dots"></div><div class="store-box" title="收纳盒"></div></div>
+      </div>
+      <div class="store-face store-in store-view">
+        <div class="store-head"><span class="back">返回</span><span class="title">${kind === 'apps' ? '应用收纳' : '文件收纳'}</span></div>
+        <div class="pager store-pager"><div class="track"></div></div>
+        <div class="dots store-dots"></div>
+      </div>
+    </div></div>`;
+  const storeStage = $('.store-stage', body), storeCube = $('.store-cube', body);
+  const storeOut = $('.store-out', body), storeIn = $('.store-in', body);
+  const pager = $('.pager', storeOut), track = $('.track', pager), dots = $('.dots', $('.desk-foot', storeOut));
+  const storeView = storeIn, storePager = $('.store-pager', storeIn);
+  const storeTrack = $('.track', storePager), storeDots = $('.store-dots', storeIn);
+  const boxEl = $('.store-box', storeOut);
+  const setStoreHalf = () => storeStage.style.setProperty('--store-half', storeStage.clientHeight / 2 + 'px');
+  const storeHalfRo = new ResizeObserver(setStoreHalf);
+  storeHalfRo.observe(storeStage); setStoreHalf();
   let page = 0, pages = 1, per = 1, cols = 1, flipTimer = null;
+  let storePage = 0, storePages = 1, storePer = 1, storeCols = 1;
+  const storeOpen = () => body.classList.contains('store-open');
 
   const iconEl = it => {
     const el = document.createElement('div');
     el.className = 'icon';
-    el.title = it.name;
+    if (it.virtual || it.stored) el.title = it.name;
     el.dataset.path = it.path;
     el._it = it;
     if (isSel(kind, it.path)) el.classList.add('sel');
@@ -127,68 +222,142 @@ function mountIcons(body, kind) {
       const ph = $('.ph', el);
       if (ph) ph.outerHTML = `<img src="${u}" draggable="false">`;
     });
+    if (!it.virtual && !it.stored) {
+      el.addEventListener('pointerenter', () => showStoreTip(el));
+      el.addEventListener('pointerleave', hideStoreTip);
+    }
     return el;
   };
 
-  const go = p => {
-    page = Math.max(0, Math.min(pages - 1, p));
-    track.style.transform = `translateX(${-page * 100}%)`;
-    dots.querySelectorAll('i').forEach((d, i) => d.classList.toggle('on', i === page));
+  const go = (p, inStore = false) => {
+    if (inStore) {
+      storePage = Math.max(0, Math.min(storePages - 1, p));
+      storeTrack.style.transform = `translateX(${-storePage * 100}%)`;
+      storeDots.querySelectorAll('i').forEach((d, i) => d.classList.toggle('on', i === storePage));
+    } else {
+      page = Math.max(0, Math.min(pages - 1, p));
+      track.style.transform = `translateX(${-page * 100}%)`;
+      dots.querySelectorAll('i').forEach((d, i) => d.classList.toggle('on', i === page));
+    }
+  };
+
+  const paintBox = () => {
+    const n = storedItems(kind).length;
+    boxEl.classList.toggle('empty', n === 0);
+    boxEl.innerHTML = '<span class="lab">收纳</span>';
+  };
+
+  const fillPages = (list, trackEl, dotsEl, inStore, emptyText) => {
+    hideStoreTip();
+    const host = inStore ? storePager : pager;
+    const W = host.clientWidth, H = host.clientHeight;
+    const c = Math.max(1, Math.floor(W / CELL_W)), rows = Math.max(1, Math.floor(H / CELL_H));
+    const ppp = c * rows;
+    const nPages = Math.max(1, Math.ceil(list.length / ppp));
+    if (inStore) { storeCols = c; storePer = ppp; storePages = nPages; }
+    else { cols = c; per = ppp; pages = nPages; }
+    trackEl.innerHTML = '';
+    if (!list.length) trackEl.innerHTML = `<div class="empty">${emptyText}</div>`;
+    for (let p = 0; p < nPages && list.length; p++) {
+      const pg = document.createElement('div');
+      pg.className = 'page';
+      pg.style.gridTemplateColumns = `repeat(${c}, ${CELL_W}px)`;
+      pg.style.gridAutoRows = `${CELL_H}px`;
+      list.slice(p * ppp, (p + 1) * ppp).forEach(it => pg.appendChild(iconEl(it)));
+      trackEl.appendChild(pg);
+    }
+    dotsEl.innerHTML = nPages > 1 ? Array.from({ length: nPages }, (_, i) => `<i data-p="${i}"></i>`).join('') : '';
+    trackEl.style.transition = 'none';
+    go(inStore ? storePage : page, inStore);
+    requestAnimationFrame(() => trackEl.style.transition = '');
+  };
+
+  const drawStore = () => {
+    if (!desktopItems) return;
+    fillPages(storedItems(kind), storeTrack, storeDots, true, '收纳盒是空的');
+    paintBox();
   };
 
   const draw = () => {
     if (!desktopItems) return;
     if (lift) { redrawLater = true; return; }      // 正拿着图标时不重建，松手后补一次
-    const list = ordered(kind);
-    const W = pager.clientWidth, H = pager.clientHeight;
-    cols = Math.max(1, Math.floor(W / CELL_W)); const rows = Math.max(1, Math.floor(H / CELL_H));
-    per = cols * rows;
-    pages = Math.max(1, Math.ceil(list.length / per));
-    track.innerHTML = '';
-    if (!list.length) track.innerHTML = `<div class="empty">${kind === 'apps' ? '桌面上没有软件快捷方式' : '桌面上没有文件或文件夹'}</div>`;
-    for (let p = 0; p < pages && list.length; p++) {
-      const pg = document.createElement('div');
-      pg.className = 'page';
-      pg.style.gridTemplateColumns = `repeat(${cols}, ${CELL_W}px)`;
-      pg.style.gridAutoRows = `${CELL_H}px`;
-      list.slice(p * per, (p + 1) * per).forEach(it => pg.appendChild(iconEl(it)));
-      track.appendChild(pg);
+    if (renaming) { redrawAfterRename = true; return; }   // 正在改名时重建会把输入框冲掉，改完再补
+    const list = visibleItems(kind);
+    const storedN = storedItems(kind).length;
+    const empty = storedN
+      ? (kind === 'apps' ? '没有摆在外面的应用' : '没有摆在外面的文件')
+      : (kind === 'apps' ? '桌面上没有软件快捷方式' : '桌面上没有文件或文件夹');
+    fillPages(list, track, dots, false, empty);
+    paintBox();
+    if (pendingFocus) {
+      const idx = list.findIndex(i => i.path === pendingFocus);
+      if (idx >= 0) {
+        go(Math.floor(idx / per));
+        selSet(kind, [pendingFocus], pendingFocus);
+        pendingFocus = null;
+      }
     }
-    dots.innerHTML = pages > 1 ? Array.from({ length: pages }, (_, i) => `<i data-p="${i}"></i>`).join('') : '';
-    track.style.transition = 'none';
-    go(page);
-    requestAnimationFrame(() => track.style.transition = '');
+    if (storeOpen()) drawStore();
   };
 
-  // 单击直接打开；Ctrl / Shift 单击是选中
-  track.addEventListener('click', e => {
-    const ic = e.target.closest('.icon');
-    if (!ic || e.target.closest('.rename') || swallow) return;
-    const p = ic.dataset.path;
-    if (e.ctrlKey) {
-      const next = new Set(selKind === kind ? sel : []);
-      next.has(p) ? next.delete(p) : next.add(p);
-      return selSet(kind, next, p);
-    }
-    if (e.shiftKey) {
-      const list = ordered(kind).map(i => i.path);
-      const a = selKind === kind && selAnchor ? list.indexOf(selAnchor) : -1, b = list.indexOf(p);
-      if (a < 0) return selSet(kind, [p], p);
-      return selSet(kind, list.slice(Math.min(a, b), Math.max(a, b) + 1));
-    }
+  let storeFlatTimer = null;
+  const flattenStore = () => storeStage.classList.add('flat');
+  const unflattenStore = () => { storeCube.style.transition = 'none'; storeStage.classList.remove('flat'); void storeCube.offsetWidth; storeCube.style.transition = ''; };
+  const flipStore = (on, anim = true) => {
+    clearTimeout(storeFlatTimer);
+    if (anim) unflattenStore();
+    if (!anim) storeCube.style.transition = 'none';
+    body.classList.toggle('store-open', on);
+    storeCube.style.setProperty('--store-rot', on ? '90deg' : '0deg');
+    storeOut.classList.toggle('front', !on);
+    storeIn.classList.toggle('front', on);
+    if (!anim) requestAnimationFrame(() => requestAnimationFrame(() => { storeCube.style.transition = ''; flattenStore(); }));
+    else storeFlatTimer = setTimeout(() => { if (storeOpen() === on) flattenStore(); }, 900);
+  };
+  flattenStore();
+  const openStore = () => {
+    if (storeOpen()) return;
     selClear();
-    launchIcon(ic);
-  });
-  // 右键弹自绘菜单；按住 Shift 右键直接弹系统原生菜单
-  track.addEventListener('contextmenu', e => {
-    const ic = e.target.closest('.icon');
-    if (!ic || e.target.closest('.rename')) return;
-    e.preventDefault();
-    // 右键没选中的图标 = 改为只选它（跟资源管理器一样）；右键已选中的 = 对整批操作
-    if (!isSel(kind, ic.dataset.path)) selSet(kind, [ic.dataset.path], ic.dataset.path);
-    if (e.shiftKey) desk.menu(ic.dataset.path);
-    else openIconMenu(e.clientX, e.clientY, ic);
-  });
+    drawStore();
+    flipStore(true);
+  };
+  const closeStore = () => {
+    if (!storeOpen()) return;
+    selClear();
+    flipStore(false);
+  };
+
+  const bindClicks = (trackEl, inStore) => {
+    trackEl.addEventListener('click', e => {
+      const ic = e.target.closest('.icon');
+      if (!ic || e.target.closest('.rename') || swallow) return;
+      const p = ic.dataset.path;
+      const listFn = inStore ? storedItems : visibleItems;
+      if (e.ctrlKey) {
+        const next = new Set(selKind === kind ? sel : []);
+        next.has(p) ? next.delete(p) : next.add(p);
+        return selSet(kind, next, p);
+      }
+      if (e.shiftKey) {
+        const list = listFn(kind).map(i => i.path);
+        const a = selKind === kind && selAnchor ? list.indexOf(selAnchor) : -1, b = list.indexOf(p);
+        if (a < 0) return selSet(kind, [p], p);
+        return selSet(kind, list.slice(Math.min(a, b), Math.max(a, b) + 1));
+      }
+      selClear();
+      launchIcon(ic);
+    });
+    trackEl.addEventListener('contextmenu', e => {
+      const ic = e.target.closest('.icon');
+      if (!ic || e.target.closest('.rename')) return;
+      e.preventDefault();
+      if (!isSel(kind, ic.dataset.path)) selSet(kind, [ic.dataset.path], ic.dataset.path);
+      if (e.shiftKey) desk.menu(ic.dataset.path);
+      else openIconMenu(e.clientX, e.clientY, ic);
+    });
+  };
+  bindClicks(track, false);
+  bindClicks(storeTrack, true);
 
   // 桌面文件面的空白处右键：新建文件夹 / 常用文件；建好后翻到它所在页、选中并直接进入改名
   const createHere = async type => {
@@ -202,15 +371,20 @@ function mountIcons(body, kind) {
     setTimeout(() => ic.isConnected && startRename(ic), 260);   // 等翻页动画结束再进改名
   };
   if (kind === 'files') body.addEventListener('contextmenu', e => {
-    if (e.target.closest('.icon,.dots i,.rename') || document.body.classList.contains('edit')) return;
+    if (storeOpen() || e.target.closest('.icon,.dots i,.rename,.store-box,.store-view') || document.body.classList.contains('edit')) return;
     e.preventDefault();
     selClear();
     openListMenu(e.clientX, e.clientY, body, NEW_MENU.map(m => m === '-' ? m : { label: m[1], icon: m[2], run: () => createHere(m[0]) }));
   });
 
+  boxEl.addEventListener('click', e => { e.stopPropagation(); openStore(); });
+  $('.back', storeView).addEventListener('click', e => { e.stopPropagation(); closeStore(); });
+
   // 空白处拖框选
   body.addEventListener('pointerdown', e => {
-    if (e.button !== 0 || e.target.closest('.icon,.dots i') || document.body.classList.contains('edit')) return;
+    if (e.button !== 0 || e.target.closest('.icon,.dots i,.store-box,.store-head') || document.body.classList.contains('edit')) return;
+    const hostPager = storeOpen() ? storePager : pager;
+    const hostTrack = storeOpen() ? storeTrack : track;
     const base = e.ctrlKey && selKind === kind ? new Set(sel) : new Set();
     const sx = e.clientX, sy = e.clientY;
     let box = null;
@@ -222,8 +396,8 @@ function mountIcons(body, kind) {
       }
       const L = Math.min(sx, ev.clientX), T = Math.min(sy, ev.clientY), R = Math.max(sx, ev.clientX), B = Math.max(sy, ev.clientY);
       Object.assign(box.style, { left: L + 'px', top: T + 'px', width: R - L + 'px', height: B - T + 'px' });
-      const pr = pager.getBoundingClientRect(), next = new Set(base);
-      track.querySelectorAll('.icon').forEach(el => {
+      const pr = hostPager.getBoundingClientRect(), next = new Set(base);
+      hostTrack.querySelectorAll('.icon').forEach(el => {
         const r = el.getBoundingClientRect();
         if (r.right < pr.left || r.left > pr.right) return;          // 别的页上的不算
         if (r.left < R && r.right > L && r.top < B && r.bottom > T) next.add(el.dataset.path);
@@ -238,15 +412,20 @@ function mountIcons(body, kind) {
   });
 
   // 翻页
-  let wheelLock = 0;
-  pager.addEventListener('wheel', e => {
-    if (pages < 2 || Date.now() < wheelLock) return;
-    const d = Math.abs(e.deltaY) > Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
-    if (Math.abs(d) < 8) return;
-    wheelLock = Date.now() + 450;
-    go(page + (d > 0 ? 1 : -1));
-  }, { passive: true });
+  const bindPager = (pg, getPages, inStore) => {
+    let wheelLock = 0;
+    pg.addEventListener('wheel', e => {
+      if (getPages() < 2 || Date.now() < wheelLock) return;
+      const d = Math.abs(e.deltaY) > Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      if (Math.abs(d) < 8) return;
+      wheelLock = Date.now() + 450;
+      go((inStore ? storePage : page) + (d > 0 ? 1 : -1), inStore);
+    }, { passive: true });
+  };
+  bindPager(pager, () => pages, false);
+  bindPager(storePager, () => storePages, true);
   dots.addEventListener('click', e => { if (e.target.dataset.p) go(+e.target.dataset.p); });
+  storeDots.addEventListener('click', e => { if (e.target.dataset.p) go(+e.target.dataset.p, true); });
 
   /* 长按拿起排序（像手机桌面）：按住 400ms 不动 → 图标浮起跟着鼠标走，经过的位置其它图标实时让位，
    * 拖到左右边缘停一下翻页，松手落位并保存。按住期间移动超过 6px 视为没长按，松手照常是单击打开 */
@@ -256,7 +435,7 @@ function mountIcons(body, kind) {
 
   track.addEventListener('pointerdown', e => {
     const ic = e.target.closest('.icon');
-    if (!ic || e.button !== 0 || e.ctrlKey || e.shiftKey || e.target.closest('.rename') || lift) return;
+    if (!ic || e.button !== 0 || e.ctrlKey || e.shiftKey || e.target.closest('.rename') || lift || storeOpen()) return;
     cancelHold();
     hold = { ic, id: e.pointerId, x: e.clientX, y: e.clientY, t: setTimeout(() => { const h = hold; hold = null; startLift(h, e); }, HOLD) };
   });
@@ -273,7 +452,8 @@ function mountIcons(body, kind) {
     document.body.appendChild(ghost);
     ic.classList.add('lifted');
     body.classList.add('arranging');
-    lift = { ic, path: ic.dataset.path, ghost, dx: h.x - r.left, dy: h.y - r.top, order: [...config.order[kind]], x: h.x, y: h.y };
+    lift = { ic, path: ic.dataset.path, ghost, dx: h.x - r.left, dy: h.y - r.top,
+      order: visibleItems(kind).map(i => i.path), full: [...config.order[kind]], x: h.x, y: h.y };
     try { track.setPointerCapture(h.id); } catch {}
     addEventListener('pointerup', drop, true);
     addEventListener('pointercancel', drop, true);
@@ -336,11 +516,11 @@ function mountIcons(body, kind) {
     removeEventListener('pointercancel', drop, true);
     clearTimeout(flipTimer); flipTimer = null;
     if (!lift) return;
-    const { ic, ghost, order } = lift;
+    const { ic, ghost, order, full } = lift;
     lift = null;
     // 这一下松手会紧跟一个 click，别让它把图标打开
     swallow = true; setTimeout(() => { swallow = false; });
-    config.order = { ...config.order, [kind]: order };
+    config.order = { ...config.order, [kind]: mergeVisibleOrder(full, order) };
     desk.setConfig({ order: config.order });
     // 副本飞回空位再消失
     const r = ic.getBoundingClientRect();
@@ -358,19 +538,56 @@ function mountIcons(body, kind) {
   // 模块尺寸变了，重新算每页能放几个
   let lastSize = '';
   const ro = new ResizeObserver(() => {
-    const s = `${pager.clientWidth}x${pager.clientHeight}`;
+    const host = storeOpen() ? storePager : pager;
+    const s = `${host.clientWidth}x${host.clientHeight}x${storeOpen()}`;
     if (s !== lastSize) { lastSize = s; draw(); }
   });
   ro.observe(pager);
+  ro.observe(storePager);
 
   iconViews[kind] = draw;
+  storeViews[kind] = { open: openStore, close: closeStore, isOpen: storeOpen };
   draw();
-  return () => { ro.disconnect(); delete iconViews[kind]; removeEventListener('pointermove', onMove); removeEventListener('pointerup', cancelHold); cancelHold(); drop(); };
+  return () => { ro.disconnect(); storeHalfRo.disconnect(); delete iconViews[kind]; delete storeViews[kind]; removeEventListener('pointermove', onMove); removeEventListener('pointerup', cancelHold); cancelHold(); drop(); };
 }
 
 function launchIcon(ic) {
   ic.classList.remove('launch'); void ic.offsetWidth; ic.classList.add('launch');
-  desk.open(ic.dataset.path);
+  openPaths([ic.dataset.path]);
+}
+
+function comeOut(it) {
+  if (!it || !it.stored) return;
+  if (storeViews[it.kind]) storeViews[it.kind].close();
+  pendingFocus = it.path;
+  refreshDesktop();
+}
+
+function openPaths(ps) {
+  const stored = (desktopItems || []).filter(i => ps.includes(i.path) && i.stored);
+  ps.forEach(p => desk.open(p));
+  if (!stored.length) return;
+  stored.forEach(it => storeViews[it.kind] && storeViews[it.kind].close());
+  pendingFocus = stored.length === 1 ? stored[0].path : null;
+  refreshDesktop();
+}
+
+async function storeIcons(items) {
+  const ps = items.filter(i => i && !i.virtual).map(i => i.path);
+  if (!ps.length) return;
+  await desk.store(ps);
+  ps.forEach(p => sel.delete(p));
+  selPaint();
+  toast(ps.length > 1 ? `${ps.length} 项已收进收纳盒` : '已收进收纳盒');
+  refreshDesktop();
+}
+
+async function restoreIcons(items) {
+  const ps = items.filter(i => i && !i.virtual).map(i => i.path);
+  if (!ps.length) return;
+  await desk.restore(ps);
+  toast(ps.length > 1 ? `${ps.length} 项已放回桌面` : '已放回桌面');
+  refreshDesktop();
 }
 
 /* ===================== 自绘右键菜单（替代系统菜单，风格跟面板一致） =====================
@@ -399,6 +616,8 @@ const MENU_ICONS = {
   check:  svg('<rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="m5.2 8.2 2 2 3.8-4.2"/>'),
   note:   svg('<path d="M4 2h5.2L12.5 5.3V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zM9 2v3.5h3.5M5.2 8.2h5.1M5.2 10.6h3.4"/>'),
   uncheck: svg('<rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5.5 8h5"/>'),
+  box:    svg('<path d="M2.5 5.5h11v7a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z"/><path d="M2.5 5.5 4.1 2.8h7.8L13.5 5.5M6.2 8.5h3.6"/>'),
+  unbox:  svg('<path d="M2.5 6.8h11v6.2a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z"/><path d="M2.5 6.8 4.1 4.1h7.8L13.5 6.8M8 1.8v6.2M5.8 5.8 8 3.6l2.2 2.2"/>'),
 };
 
 // 空白处右键的「新建」菜单：[类型, 文字, 图标]，类型对应 main.js 的 NEW_TYPES
@@ -445,12 +664,15 @@ async function trashItems(paths) {
 function multiMenuItems(items) {
   const ps = items.map(i => i.path);
   if (items.some(i => i.virtual)) return [   // 混了此电脑 / 回收站：只能批量打开
-    { label: `打开这 ${ps.length} 项`, icon: 'open', bold: true, run: () => ps.forEach(p => desk.open(p)) },
+    { label: `打开这 ${ps.length} 项`, icon: 'open', bold: true, run: () => openPaths(ps) },
     '-',
     { label: '取消选择', icon: 'clear', hint: 'Esc', run: selClear },
   ];
+  const stored = items.filter(i => i.stored), loose = items.filter(i => !i.stored);
   return [
-    { label: `打开这 ${ps.length} 项`, icon: 'open', bold: true, run: () => ps.forEach(p => desk.open(p)) },
+    { label: `打开这 ${ps.length} 项`, icon: 'open', bold: true, run: () => openPaths(ps) },
+    loose.length && { label: loose.length > 1 ? `收进收纳盒（${loose.length} 项）` : '收进收纳盒', icon: 'box', run: () => storeIcons(loose) },
+    stored.length && { label: stored.length > 1 ? `放出来（${stored.length} 项）` : '放出来', icon: 'unbox', run: () => restoreIcons(stored) },
     items.every(i => i.kind === 'files') && { label: '压缩为 ZIP', icon: 'zip', run: () => zipItems(ps) },
     '-',
     { label: '复制', icon: 'copy', run: () => { desk.copyFile(ps); toast('已复制，可在资源管理器里粘贴'); } },
@@ -476,8 +698,11 @@ function iconMenuItems(ic) {
   const isArc = !it.isDir && ARCHIVE.test(p), arcName = p.split('\\').pop().replace(ARCHIVE, '');
   return [
     { label: '打开', icon: 'open', bold: true, run: () => launchIcon(ic) },
-    isNotes && { label: '新建笔记', icon: 'note', run: () => desk.launchWith(p, '--new-note').then(ok => ok || toast('没能启动笔记收纳', true)) },
-    it.kind === 'apps' && RUNNABLE.test(p) && { label: '以管理员身份运行', icon: 'shield', run: () => desk.runas(p) },
+    it.stored
+      ? { label: '放出来', icon: 'unbox', run: () => restoreIcons([it]) }
+      : { label: '收进收纳盒', icon: 'box', run: () => storeIcons([it]) },
+    isNotes && { label: '新建笔记', icon: 'note', run: () => desk.launchWith(p, '--new-note').then(ok => { if (!ok) return toast('没能启动笔记收纳', true); comeOut(it); }) },
+    it.kind === 'apps' && RUNNABLE.test(p) && { label: '以管理员身份运行', icon: 'shield', run: () => { desk.runas(p); comeOut(it); } },
     { label: isLnk ? '打开文件所在的位置' : '在资源管理器中显示', icon: 'folder', run: () => desk.reveal(p) },
     it.kind === 'apps' && RUNNABLE.test(p) && { label: '卸载', icon: 'uninstall', danger: true, run: () => uninstallApp(p) },
     it.kind === 'files' && '-',
@@ -597,10 +822,11 @@ addEventListener('keydown', e => {
     const face = document.querySelector('.face.front');
     if (!face) return;
     e.preventDefault();
-    selSet(face.dataset.k, ordered(face.dataset.k).map(i => i.path));
+    const list = face.classList.contains('store-open') ? storedItems(face.dataset.k) : visibleItems(face.dataset.k);
+    selSet(face.dataset.k, list.map(i => i.path));
   } else if (e.key === 'Escape') selClear();
   else if (e.key === 'Delete' && sel.size) trashItems([...sel]);
-  else if (e.key === 'Enter' && sel.size) [...sel].forEach(p => desk.open(p));
+  else if (e.key === 'Enter' && sel.size) openPaths([...sel]);
 });
 // 点面板以外的地方 = 取消选择
 addEventListener('pointerdown', e => {
@@ -609,10 +835,13 @@ addEventListener('pointerdown', e => {
 addEventListener('resize', closeMenu);
 addEventListener('wheel', closeMenu, { passive: true });
 
-/* 就地重命名：名字变成输入框，回车/失焦提交，Esc 取消 */
+/* 就地重命名：名字变成输入框，回车/失焦提交，Esc 取消。
+ * 改名期间图标面不重建（新建文件夹后 0.4 秒桌面监听就会触发一次刷新），结束后补画 */
+let renaming = false, redrawAfterRename = false;
 function startRename(ic) {
   const it = ic._it, nameEl = $('.name', ic);
-  if (!nameEl) return;
+  if (!nameEl || renaming) return;
+  renaming = true;
   const base = it.path.split('\\').pop();
   const keepExt = base !== it.name;          // 软件图标隐藏了 .lnk 等扩展名，改名时自动补回
   const ta = document.createElement('textarea');
@@ -624,7 +853,11 @@ function startRename(ic) {
   ta.setSelectionRange(0, !keepExt && !it.isDir && dot > 0 ? dot : ta.value.length);   // 默认不选中扩展名，跟资源管理器一样
 
   let done = false;
-  const restore = () => ta.replaceWith(nameEl);
+  const restore = () => {
+    ta.replaceWith(nameEl);
+    renaming = false;
+    if (redrawAfterRename) { redrawAfterRename = false; Object.values(iconViews).forEach(f => f()); }
+  };
   const finish = async ok => {
     if (done) return; done = true;
     const v = ta.value.trim();
@@ -676,15 +909,40 @@ function mountDesktop(body) {
   ro.observe(stage); setHalf();
 
   let idx = Math.max(0, DESK_TABS.findIndex(t => t[0] === (config.tabs || {}).desktop));
+  let tabFlatTimer = null;
+  const flattenTab = () => stage.classList.add('flat');
+  const unflattenTab = () => { cube.style.transition = 'none'; stage.classList.remove('flat'); void cube.offsetWidth; cube.style.transition = ''; };
   const show = (i, anim = true) => {
     idx = i;
+    clearTimeout(tabFlatTimer);
+    if (anim) unflattenTab();
     if (!anim) cube.style.transition = 'none';
     cube.style.setProperty('--rot', -90 * i + 'deg');
     faces.forEach((f, j) => f.classList.toggle('front', j === i));
     body.querySelectorAll('.seg i').forEach((t, j) => t.classList.toggle('on', j === i));
-    if (!anim) requestAnimationFrame(() => requestAnimationFrame(() => cube.style.transition = ''));
+    if (!anim) requestAnimationFrame(() => requestAnimationFrame(() => { cube.style.transition = ''; flattenTab(); }));
+    else tabFlatTimer = setTimeout(() => { if (idx === i) flattenTab(); }, 900);
   };
   show(idx, false);
+
+  // 给收纳面的「模糊壁纸」毛玻璃对齐当前壁纸（和股票 glassSync 同一套算法）。
+  // 变量写在 .stage 上，两个切面的 .store-face::before 都能继承。
+  let deskGlassKey = '', deskGlassRaf = 0;
+  const syncDeskGlass = () => {
+    deskGlassRaf = requestAnimationFrame(syncDeskGlass);
+    if (!wallInfo) return;
+    const r = stage.getBoundingClientRect(), W = innerWidth, H = innerHeight;
+    const key = `${r.left}|${r.top}|${W}|${H}|${wallInfo.u}`;
+    if (key === deskGlassKey) return;
+    deskGlassKey = key;
+    const bw = W + 32, bh = H + 32, sc = Math.max(bw / wallInfo.iw, bh / wallInfo.ih);
+    const gw = wallInfo.iw * sc, gh = wallInfo.ih * sc;
+    stage.style.setProperty('--gw', gw + 'px'); stage.style.setProperty('--gh', gh + 'px');
+    stage.style.setProperty('--gx', (-16 + (bw - gw) / 2 - (r.left - 40)) + 'px');
+    stage.style.setProperty('--gy', (-16 + (bh - gh) / 2 - (r.top - 40)) + 'px');
+  };
+  syncDeskGlass();
+
   // 鼠标悬停 120ms 就切换（短暂划过不算，免得路过时误翻）
   let hoverTimer = null;
   const pick = k => {
@@ -699,7 +957,7 @@ function mountDesktop(body) {
     t.addEventListener('pointerleave', () => clearTimeout(hoverTimer));
     t.addEventListener('click', () => { clearTimeout(hoverTimer); pick(t.dataset.k); });
   });
-  return () => { ro.disconnect(); cleans.forEach(c => c && c()); };
+  return () => { cancelAnimationFrame(deskGlassRaf); ro.disconnect(); cleans.forEach(c => c && c()); };
 }
 
 /* ===================== 天气 ===================== */
@@ -724,8 +982,7 @@ function mountWeather(body) {
   const alertBar = () => {
     const al = cur.alerts || [];
     if (!al.length) return '';
-    return `<div class="wx-alerts"><div class="wx-al-chips">${al.map((a, i) => `<span class="wx-al lv-${LV[a.level] || 'gray'} ${a.kind} ${i === alOpen ? 'on' : ''}" data-i="${i}"
-        title="${esc(a.title)} ${range(a)}">${a.icon} ${esc(a.title)}<em>${range(a)}</em></span>`).join('')}</div></div>`;
+    return `<div class="wx-alerts"><div class="wx-al-chips">${al.map((a, i) => `<span class="wx-al lv-${LV[a.level] || 'gray'} ${a.kind} ${i === alOpen ? 'on' : ''}" data-i="${i}">${a.icon} ${esc(a.title)}<em>${range(a)}</em></span>`).join('')}</div></div>`;
   };
   // 卡片：图标块 + 标题 / 时间 + 等级牌；官方预警正文开头【……】那句拆出来当副标题
   const KIND_TXT = { official: '官方预警', typhoon: '台风', forecast: '预报推算' };
@@ -762,7 +1019,6 @@ function mountWeather(body) {
   const noiseSync = () => {
     noiseBtn.classList.toggle('on', !!config.wxNoise);
     $('svg', noiseBtn).innerHTML = config.wxNoise ? SPK_ON : SPK_OFF;
-    noiseBtn.title = `天气白噪音：${config.wxNoise ? '开' : '关'}（点击开关，滚轮调音量 ${Math.round(noiseVol() * 100)}%，右键选声音）`;
   };
   const noiseFiles = async () => { try { return await desk.wxSoundList(); } catch { return { names: {}, files: {} }; } };
   const noisePick = (kind, files) => {
@@ -851,9 +1107,7 @@ function mountWeather(body) {
       const l = pos(d.min), w = Math.max(pos(d.max) - l, 3);
       const on = alertsOn(d.date), top = on[0];
       const warn = top ? ` warn lv-${LV[top.level] || 'gray'}` : '';
-      const tip = on.map(a => `
-${a.icon} ${a.title}`).join('');
-      return `<div class="wx-row ${d.trend ? 'trend' : ''} ${dt.getDay() % 6 === 0 ? 'weekend' : ''}${warn}" title="${d.text || ''}${d.trend ? '（长期趋势，仅供参考）' : ''} · ${d.min}° ~ ${d.max}°${esc(tip)}">
+      return `<div class="wx-row ${d.trend ? 'trend' : ''} ${dt.getDay() % 6 === 0 ? 'weekend' : ''}${warn}">
         <span class="lbl">${label}</span><span class="dt">${md(d.date)}</span>
         <span class="ico">${d.icon || ''}</span><span class="txt">${d.text || ''}</span>
         <span class="rng"><span class="track"><span class="low" style="width:${l}%;--a:${tempColor(d.min)}"></span>
@@ -874,9 +1128,9 @@ ${a.icon} ${a.title}`).join('');
     fMainC.innerHTML = `
       <div class="wx-page">
       <div class="wx-now">
-        <div class="wx-city" title="切换城市">${esc(cur.city)}<span class="chev">›</span></div>
+        <div class="wx-city">${esc(cur.city)}<span class="chev">›</span></div>
         <div class="wx-temp">${cur.now.temp}<span class="deg">°</span></div>
-        <div class="wx-cond"><span title="实况${cur.now.time ? ' · ' + cur.now.time + ' 观测' : ''}">${cur.now.icon} ${cur.now.text}</span><span class="wx-hl">${t.text !== cur.now.text ? `今天${t.text}<i></i>` : ''}最低 ${t.min}°<i></i>最高 ${t.max}°</span></div>
+        <div class="wx-cond"><span>${cur.now.icon} ${cur.now.text}</span><span class="wx-hl">${t.text !== cur.now.text ? `今天${t.text}<i></i>` : ''}最低 ${t.min}°<i></i>最高 ${t.max}°</span></div>
       </div>
       ${alertBar()}
       <div class="wx-sheets"><div class="wx-cutbox">
@@ -971,7 +1225,7 @@ ${a.icon} ${a.title}`).join('');
   // 城市列表每行右侧的今日天气：图标 + 最低~最高温。按坐标缓存 20 分钟，翻进城市页不用每次都重拉
   const rowCache = new Map();
   const rowKey = c => c ? `${c.lat.toFixed(2)},${c.lon.toFixed(2)}` : 'auto';
-  const rowHtml = w => { const t = w.days[0]; return `<span class="ic" title="${w.now.text} · 现在 ${w.now.temp}°">${w.now.icon}</span>${t.min}°~${t.max}°`; };
+  const rowHtml = w => { const t = w.days[0]; return `<span class="ic">${w.now.icon}</span>${t.min}°~${t.max}°`; };
   const rowWx = c => { const h = rowCache.get(rowKey(c)); return h && Date.now() - h.t < 20 * 60e3 ? rowHtml(h.w) : ''; };
   const fillRowWx = rows => rows.forEach(async (c, i) => {
     const loc = i === 0 ? null : c, key = rowKey(loc);
@@ -998,7 +1252,7 @@ ${a.icon} ${a.title}`).join('');
             <span class="nm">${i === 0 ? '📍 ' : ''}${esc(c.name)}</span>
             <span class="sub">${i === 0 ? '当前位置（自动定位）' : esc([c.admin, c.country].filter(Boolean).join(' · '))}</span>
             <span class="wq">${rowWx(i === 0 ? null : c)}</span>
-            <span class="ok">${i === selIdx() ? '✓' : ''}</span><span class="x" ${i ? 'title="删除">✕' : '>'}</span>
+            <span class="ok">${i === selIdx() ? '✓' : ''}</span><span class="x">${i ? '✕' : ''}</span>
           </div>`).join('')}</div>
       </div>`;
     fillRowWx(rows);
@@ -1650,7 +1904,7 @@ function mountStocks(body) {
     add.title = sum ? '修改这笔模拟买入的价格和金额' : '填买入价（金额可不填，不填只算涨跌），K 线上画一条虚线（只记在当前分组）';
     if (chart) chart.setMarks(sum ? [{ p: sum.cost }] : []);
   };
-  /* 已自选：按钮写着所在分组，点开一个勾选列表，可以同时勾多个分组（至少留一个）；
+  /* 已自选：详情页不再提供改分组入口（列表页就能管）。
    * 还没自选：「加到 当前分组」 */
   const renderGrp = () => {
     const w = watchOf(cur), box = $('.grp', fDet);
@@ -1659,25 +1913,8 @@ function mountStocks(body) {
       $('.add-w', box).onclick = () => { addWatch(cur, addTarget()); cur = watchOf(cur) || cur; renderGrp(); };
       return;
     }
-    const gs = skGrps(w);
-    box.innerHTML = `<span class="sk-btn sk-gbtn" title="所在分组（可以同时在多个分组）">${esc(gs.join('、'))} ▾</span>
-      <div class="sk-gpop" hidden>${skGroups().map(n => `<i data-g="${esc(n)}"${gs.includes(n) ? ' class="on"' : ''}><b>✓</b>${esc(n)}</i>`).join('')}</div>`;
-    const pop = $('.sk-gpop', box);
-    $('.sk-gbtn', box).onclick = e => { e.stopPropagation(); pop.hidden = !pop.hidden; };
-    $('.sk-gbtn', box).onpointerdown = pop.onpointerdown = e => e.stopPropagation();   // 不让全局的「点别处收起」先把它关了
-    pop.querySelectorAll('i').forEach(i => i.onclick = () => {
-      const n = i.dataset.g, cur2 = skGrps(w);
-      const next = cur2.includes(n) ? cur2.filter(x => x !== n) : [...cur2, n];
-      if (!next.length) return;   // 至少留一个分组；要彻底移除去列表点 ✕
-      skSetGrps(w, next); saveSoon(['stockWatch']);
-      if (!next.includes(n)) skSetSims(n, w.c, []);   // 移出分组，它在这个分组里的模拟买入一起删
-      i.classList.toggle('on', next.includes(n));
-      $('.sk-gbtn', box).textContent = skGrps(w).join('、') + ' ▾';
-    });
+    box.innerHTML = '';
   };
-  // 点别处收起分组弹层
-  const closeGpop = () => { const p = $('.sk-gpop', fDet); if (p) p.hidden = true; };
-  addEventListener('pointerdown', closeGpop);
   const bindSimForm = () => {
     const form = $('.sk-simform', fDet), add = $('.sim-add', fDet), fP = $('.f-p', form), fA = $('.f-a', form);
     const close = () => { form.hidden = true; add.hidden = false; };
@@ -1837,7 +2074,7 @@ function mountStocks(body) {
     loadQuotes();
     if (view === 'detail' && cur && (['min', '1m', '30m', '1h'].includes(tf) || tick % 4 === 0)) loadKline(true);
   }, 15 * 1000);
-  return () => { alive = false; cancelAnimationFrame(glassRaf); clearInterval(timer); clearTimeout(upTimer); clearTimeout(wideTimer); clearTimeout(fullTimer); ro.disconnect(); editMo.disconnect(); removeEventListener('keydown', onKey); removeEventListener('pointerdown', closeGpop); if (chart) chart.destroy(); };
+  return () => { alive = false; cancelAnimationFrame(glassRaf); clearInterval(timer); clearTimeout(upTimer); clearTimeout(wideTimer); clearTimeout(fullTimer); ro.disconnect(); editMo.disconnect(); removeEventListener('keydown', onKey); if (chart) chart.destroy(); };
 }
 
 /* ===================== 经济指标 =====================
@@ -3472,7 +3709,48 @@ function mountTags(body) {
     if (root === input) syncEmpty();
   };
   // 键盘换行：交给浏览器的 insertLineBreak（它自己处理行尾占位和光标），不支持时才走 insertText
-  const newline = root => { if (!document.execCommand('insertLineBreak')) insertText(root, '\n'); if (root === input) syncEmpty(); };
+  const plainNewline = root => { if (!document.execCommand('insertLineBreak')) insertText(root, '\n'); if (root === input) syncEmpty(); };
+  /* 序号接龙（跟笔记本软件一样）：光标所在行以 "1." 开头，换行后下一行自动带上 "2."；
+   * 空的一条（只剩 "3. "）上再换行 = 收尾，把序号擦掉。"3.5" 这种小数不算序号，勾选框行 / 图片行也不接 */
+  const NUM_RE = /^(\d+)\.(?!\d)([ \t　]*)/;
+  const flatText = frag => {
+    let s = '';
+    const walk = n => {
+      for (const c of n.childNodes) {
+        if (c.nodeType === 3) s += c.data;
+        else if (c.nodeName === 'BR') s += '\n';
+        else if (c.nodeType === 1) {
+          if (c.matches('img, .tg-ck')) s += '￼';
+          else { if (/^(DIV|P)$/.test(c.nodeName) && s && !s.endsWith('\n')) s += '\n'; walk(c); }
+        }
+      }
+    };
+    walk(frag);
+    return s;
+  };
+  const newline = root => {
+    const sel = getSelection();
+    if (sel.rangeCount && sel.isCollapsed && root.contains(sel.anchorNode)) {
+      const r = sel.getRangeAt(0), b = document.createRange(), a = document.createRange();
+      b.setStart(root, 0); b.setEnd(r.endContainer, r.endOffset);
+      a.setStart(r.endContainer, r.endOffset); a.setEnd(root, root.childNodes.length);
+      const lines = flatText(b.cloneContents()).split('\n'), cur = lines[lines.length - 1];
+      const m = cur.match(NUM_RE);
+      if (m) {
+        const emptyItem = cur === m[0] && !flatText(a.cloneContents()).split('\n')[0].trim();
+        if (emptyItem && lines.length > 1 && NUM_RE.test(lines[lines.length - 2])) {
+          for (let i = 0; i < m[0].length; i++) sel.modify('extend', 'backward', 'character');
+          document.execCommand('delete');
+        } else {
+          plainNewline(root);
+          document.execCommand('insertText', false, `${Number(m[1]) + 1}.${m[2] || ' '}`);
+        }
+        if (root === input) syncEmpty();
+        return;
+      }
+    }
+    plainNewline(root);
+  };
   // 截图缩到 1200px 以内转 JPEG 再存，原图动辄几 MB，会把配置文件撑大
   const shrink = (file, cb) => {
     const url = URL.createObjectURL(file), img = new Image();
@@ -3984,6 +4262,7 @@ function debugInput() {
   refreshDesktop();
   if (await desk.debugInput()) debugInput();   // 放在 drawAll 之后，标签元素已经在了
   desk.on('desktop-changed', () => { iconUrls.clear(); refreshDesktop(); });
+  desk.on('store-changed', () => refreshDesktop());
   desk.on('wallpaper', u => { setWall(u); loadLuma(); });
   desk.on('edit', on => setEdit(on));
   // gupiao 投资方案推送了新的模拟买入（见 main.js applySimPush）：换掉内存里的 skSimG，只重挂股票模块

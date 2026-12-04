@@ -384,9 +384,10 @@ function shapeAt(now) {
     const e = spring(clamp01(t / 520));
     return bottleAt(lerp(outDy(), peekDy(), e) + hv * L.PEEK_HOVER);
   }
-  if (stage === 'open') return bottleAt(lerp(from.dy, 0, spring(clamp01(t / 640))));
+  const fromDy = from ? from.dy : outDy();   // 上一段还没画出第一帧就切过来时 from 是 null，当作从屏幕外起步
+  if (stage === 'open') return bottleAt(lerp(fromDy, 0, spring(clamp01(t / 640))));
   if (stage === 'panel') return bottleAt(0);
-  if (stage === 'retract' || stage === 'hide') return bottleAt(lerp(from.dy, outDy(), easeIn(clamp01(t / 340))));
+  if (stage === 'retract' || stage === 'hide') return bottleAt(lerp(fromDy, outDy(), easeIn(clamp01(t / 340))));
   return null;
 }
 // 瓶子停稳那一下水晃一晃、冒两颗气泡（真瓶子被拎着急停也是这样）
@@ -467,22 +468,28 @@ function draw(now) {
 function render() { document.body.classList.toggle('muted', muted); }
 
 /* ================= 主进程消息 ================= */
-window.vol.on('vol:peek', async ({ layout, bg, state }) => {
-  L = layout;
-  v = state.v; muted = state.muted; render();
-  hoverDrop = false; hv = 0;
-  await loadBg(bg);
-  resetWater(); lv = target = v;          // 探出来的时候水已经在里面了
-  G = null; go('peek');
-  setTimeout(() => { if (stage === 'peek') settleSlosh(28); }, 260);
+// vol:peek 要等底图解码（异步），主进程紧接着发的 vol:open / vol:hide 必须排在它后面，
+// 不然 open 先生效、peek 解码完又把 stage 改回 peek，瓶子卡在只露瓶底（第二次长按「弹不出来」就是这个）
+let peekP = Promise.resolve();
+window.vol.on('vol:peek', ({ layout, bg, state }) => {
+  peekP = (async () => {
+    L = layout;
+    v = state.v; muted = state.muted; render();
+    hoverDrop = false; hv = 0;
+    await loadBg(bg);
+    resetWater(); lv = target = v;          // 探出来的时候水已经在里面了
+    G = null; go('peek');
+    setTimeout(() => { if (stage === 'peek') settleSlosh(28); }, 260);
+  })().catch(() => {});
 });
-window.vol.on('vol:open', ({ state }) => {
+window.vol.on('vol:open', async ({ state }) => {
+  await peekP;
   v = state.v; muted = state.muted; target = v; render();
   go('open');
   setTimeout(() => { if (stage === 'open' || stage === 'panel') settleSlosh(55); }, 300);
 });
-window.vol.on('vol:retract', () => { if (stage === 'peek') go('retract'); });
-window.vol.on('vol:hide', () => { document.body.classList.remove('drag'); if (stage !== 'none') go('hide'); });
+window.vol.on('vol:retract', async () => { await peekP; if (stage === 'peek') go('retract'); });
+window.vol.on('vol:hide', async () => { await peekP; document.body.classList.remove('drag'); if (stage !== 'none') go('hide'); });
 window.vol.on('vol:ui', u => {
   const c = document.body.classList;
   c.toggle('drag', !!u.drag);
