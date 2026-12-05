@@ -1854,7 +1854,7 @@ function mountStocks(body) {
         <div class="sk-simform" hidden>
           <label>买入价<input type="number" step="any" min="0" class="f-p"></label>
           <label>买入金额<input type="number" step="any" min="0" class="f-a" placeholder="可不填"></label>
-          <span class="sk-btn pri f-ok">确定</span><span class="sk-btn f-no">取消</span>
+          <span class="sk-btn pri f-ok">确定</span><span class="sk-btn f-del" hidden>删除</span><span class="sk-btn f-no">取消</span>
         </div>
       </div>
       <div class="sk-tfs">${tfs.map(([k, n]) => `<i data-v="${k}">${n}</i>`).join('')}</div>
@@ -1888,17 +1888,33 @@ function mountStocks(body) {
   const markTf = () => fDet.querySelectorAll('.sk-tfs i').forEach(i => i.classList.toggle('on', i.dataset.v === tf));
 
   /* 模拟买入栏：每只股票在每个分组里只有一笔模拟买入（买入价 + 金额）。没有时按钮是「＋ 模拟买入」，
-   * 有了就只显示这一笔（✕ 删），按钮变成「修改」，改的是这一笔，不会再加新的。
+   * 有了就只显示这一笔（✕ 删，再点一次确认），按钮变成「修改」，改的是这一笔，不会再加新的。
+   * 修改表单里也有「删除」。删后清掉 K 线虚线，列表的涨跌/起伏和「总」回列表时按新数据重画。
    * 老版本可能存了好几笔：显示时合成一笔（成本按股数加权、金额相加），一改就存成一笔。
    * 记录按当前分组存（skSimG[分组][代码]），换个分组进来是另一套；不跟自选绑：没加自选的也能先记 */
+  const delSim = () => {
+    const form = $('.sk-simform', fDet), add = $('.sim-add', fDet);
+    skSetSims(curG(), cur.c, []);
+    if (form && !form.hidden) { form.hidden = true; if (add) add.hidden = false; }
+    renderSim();
+    toast('已删除模拟买入');
+  };
   const renderSim = () => {
     const it = cur, g = curG(), q = quotes.get(it.c), price = q && q.price, sum = skSimSum(g, it.c, price);
-    $('.chips', fDet).innerHTML = !sum ? `<span class="tip">「${esc(g)}」里的模拟买入：填买入价（金额可不填），K 线上画一条虚线</span>` : sum.amt != null
-      ? `<span class="rec" title="约 ${skQty(sum.qty)} 股">买入 <b>${skPrice(it.m, sum.cost)}</b> · 金额 <b>${skMoney(sum.amt).replace(/^\+/, '')}</b>${
-        sum.pnl == null ? '' : ` · 起伏 <b class="${skCls(sum.pnl)}">${skMoney(sum.pnl)}（${skPct(sum.pct)}）</b>`}<i class="x" title="删除模拟买入">✕</i></span>`
-      : `<span class="rec">买入 <b>${skPrice(it.m, sum.cost)}</b>${sum.pct == null ? '' : ` · 涨跌 <b class="${skCls(sum.pct)}">${skPct(sum.pct)}</b>`}<i class="x" title="删除模拟买入">✕</i></span>`;
+    const recTxt = !sum ? '' : sum.amt != null
+      ? `买入 <b>${skPrice(it.m, sum.cost)}</b> · 金额 <b>${skMoney(sum.amt).replace(/^\+/, '')}</b>${
+        sum.pnl == null ? '' : ` · 起伏 <b class="${skCls(sum.pnl)}">${skMoney(sum.pnl)}（${skPct(sum.pct)}）</b>`}`
+      : `买入 <b>${skPrice(it.m, sum.cost)}</b>${sum.pct == null ? '' : ` · 涨跌 <b class="${skCls(sum.pct)}">${skPct(sum.pct)}</b>`}`;
+    $('.chips', fDet).innerHTML = !sum ? `<span class="tip">「${esc(g)}」里的模拟买入：填买入价（金额可不填），K 线上画一条虚线</span>` :
+      `<span class="rec"${sum.amt != null ? ` title="约 ${skQty(sum.qty)} 股"` : ''}><span class="txt">${recTxt}</span><i class="x" title="删除模拟买入">✕</i></span>`;
     const x = $('.chips .rec .x', fDet);
-    if (x) x.onclick = () => { skSetSims(g, it.c, []); renderSim(); };
+    if (x) x.onclick = () => {
+      if (x.dataset.ok) { delSim(); return; }
+      x.dataset.ok = '1';
+      x.textContent = '删除';
+      x.classList.add('on');
+      x.title = '再点一次确认删除';
+    };
     const add = $('.sim-add', fDet);
     add.textContent = sum ? '修改' : '＋ 模拟买入';
     add.title = sum ? '修改这笔模拟买入的价格和金额' : '填买入价（金额可不填，不填只算涨跌），K 线上画一条虚线（只记在当前分组）';
@@ -1916,16 +1932,18 @@ function mountStocks(body) {
     box.innerHTML = '';
   };
   const bindSimForm = () => {
-    const form = $('.sk-simform', fDet), add = $('.sim-add', fDet), fP = $('.f-p', form), fA = $('.f-a', form);
+    const form = $('.sk-simform', fDet), add = $('.sim-add', fDet), fP = $('.f-p', form), fA = $('.f-a', form), fDel = $('.f-del', form);
     const close = () => { form.hidden = true; add.hidden = false; };
     add.onclick = () => {
       // 已经有了就带出原来的价格和金额来改；没有就默认现价
       const q = quotes.get(cur.c), sum = skSimSum(curG(), cur.c, null), fix = v => +v.toFixed(skDec(cur.m, Math.abs(v)));
       fP.value = sum ? fix(sum.cost) : q && q.price != null ? fix(q.price) : '';
       fA.value = sum && sum.amt != null ? +sum.amt.toFixed(2) : '';
+      if (fDel) fDel.hidden = !sum;
       form.hidden = false; add.hidden = true;
       fP.focus(); fP.select();
     };
+    if (fDel) fDel.onclick = () => delSim();
     $('.f-no', form).onclick = close;
     $('.f-ok', form).onclick = () => {
       const p = +fP.value, a = +fA.value;
