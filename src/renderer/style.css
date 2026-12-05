@@ -641,12 +641,10 @@ body.edit #editBar{transform:translate(-50%,0)}
 .sk-simbar .chips{flex:1;min-width:0;display:flex;flex-wrap:wrap;gap:4px;max-height:44px;overflow-y:auto}
 .sk-simbar .chips::-webkit-scrollbar{display:none}
 .sk-simbar .tip{color:rgba(255,255,255,.45)}
-.sk-simbar .rec{display:inline-flex;align-items:center;gap:4px;max-width:100%;min-width:0;white-space:nowrap;padding:1px 4px 1px 7px;border-radius:6px;background:rgba(255,154,60,.16);border:1px dashed rgba(255,154,60,.6);color:#ffd2a8}
-.sk-simbar .rec .txt{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.sk-simbar .rec{position:relative;white-space:nowrap;padding:1px 18px 1px 7px;border-radius:6px;background:rgba(255,154,60,.16);border:1px dashed rgba(255,154,60,.6);color:#ffd2a8}
 .sk-simbar .rec b.up{color:var(--up)} .sk-simbar .rec b.down{color:var(--down)}
-.sk-simbar .rec .x{flex:none;font-style:normal;font-size:12px;line-height:1.4;padding:0 5px;border-radius:4px;cursor:pointer;opacity:.8}
-.sk-simbar .rec .x:hover{opacity:1;color:#ff8a8f;background:rgba(255,80,80,.18)}
-.sk-simbar .rec .x.on{opacity:1;color:#fff;background:rgba(220,70,70,.75)}
+.sk-simbar .rec .x{position:absolute;right:4px;top:50%;transform:translateY(-50%);font-style:normal;font-size:9px;cursor:pointer;opacity:.4}
+.sk-simbar .rec .x:hover{opacity:1;color:#ff8a8f}
 .sk-simbar .grp{flex:none;display:flex;align-items:center;gap:4px}
 .sk-btn{flex:none;font-size:11.5px;padding:2px 9px;border-radius:6px;cursor:pointer;white-space:nowrap;background:rgba(255,255,255,.12);color:rgba(255,255,255,.85);transition:background .15s}
 .sk-btn:hover{background:rgba(255,255,255,.24);color:#fff}
@@ -666,8 +664,6 @@ body.edit #editBar{transform:translate(-50%,0)}
 .sk-simform input{font:inherit;font-size:11.5px;color:#fff;background:rgba(0,0,0,.3);border:1px solid rgba(255,255,255,.2);border-radius:5px;padding:2px 5px;outline:none;color-scheme:dark}
 .sk-simform input:focus{border-color:rgba(255,154,60,.8)}
 .sk-simform .f-p{width:90px} .sk-simform .f-a{width:90px}
-.sk-simform .f-del{background:rgba(220,70,70,.35);color:#ffd0d2}
-.sk-simform .f-del:hover{background:rgba(220,70,70,.7);color:#fff}
 .sk-simbar .tot{white-space:nowrap;padding:1px 8px;border-radius:6px;background:rgba(255,154,60,.28);border:1px solid rgba(255,154,60,.7);color:#ffd2a8;font-weight:600}
 .sk-simbar .tot b.up{color:var(--up)} .sk-simbar .tot b.down{color:var(--down)}
 /* 分组的「总 / 起伏」平时收起（高度 0），列表顶上继续往上滚才加 .show 展开几秒 */
