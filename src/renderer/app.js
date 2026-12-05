@@ -1850,11 +1850,11 @@ function mountStocks(body) {
       <div class="sk-ext"></div>
       <div class="sk-stats"></div>
       <div class="sk-sim">
-        <div class="sk-simbar"><div class="chips"></div><span class="sk-btn sim-add" title="填买入价和买入金额，K 线上画一条虚线，算盈亏（只记在当前分组）">＋ 模拟买入</span><span class="grp"></span></div>
+        <div class="sk-simbar"><div class="chips"></div><span class="sk-btn sim-add" title="填买入价和买入金额，K 线上画一条虚线，算盈亏（只记在当前分组）">＋ 模拟买入</span><span class="sk-btn danger sim-del" hidden title="删掉这笔模拟买入，K 线上的虚线一起去掉">删除</span><span class="grp"></span></div>
         <div class="sk-simform" hidden>
           <label>买入价<input type="number" step="any" min="0" class="f-p"></label>
           <label>买入金额<input type="number" step="any" min="0" class="f-a" placeholder="可不填"></label>
-          <span class="sk-btn pri f-ok">确定</span><span class="sk-btn f-no">取消</span>
+          <span class="sk-btn pri f-ok">确定</span><span class="sk-btn f-no">取消</span><span class="sk-btn danger f-del" hidden>删除</span>
         </div>
       </div>
       <div class="sk-tfs">${tfs.map(([k, n]) => `<i data-v="${k}">${n}</i>`).join('')}</div>
@@ -1887,8 +1887,10 @@ function mountStocks(body) {
   };
   const markTf = () => fDet.querySelectorAll('.sk-tfs i').forEach(i => i.classList.toggle('on', i.dataset.v === tf));
 
+  /* 删掉当前分组里这一笔模拟买入，并收起表单。bindSimForm 里赋上真正的实现（要先关表单再重画） */
+  let clearSim = () => {};
   /* 模拟买入栏：每只股票在每个分组里只有一笔模拟买入（买入价 + 金额）。没有时按钮是「＋ 模拟买入」，
-   * 有了就只显示这一笔（✕ 删），按钮变成「修改」，改的是这一笔，不会再加新的。
+   * 有了就只显示这一笔，按钮变成「修改」，旁边和表单里都有「删除」（记录上的 ✕ 也是删）。
    * 老版本可能存了好几笔：显示时合成一笔（成本按股数加权、金额相加），一改就存成一笔。
    * 记录按当前分组存（skSimG[分组][代码]），换个分组进来是另一套；不跟自选绑：没加自选的也能先记 */
   const renderSim = () => {
@@ -1898,10 +1900,14 @@ function mountStocks(body) {
         sum.pnl == null ? '' : ` · 起伏 <b class="${skCls(sum.pnl)}">${skMoney(sum.pnl)}（${skPct(sum.pct)}）</b>`}<i class="x" title="删除模拟买入">✕</i></span>`
       : `<span class="rec">买入 <b>${skPrice(it.m, sum.cost)}</b>${sum.pct == null ? '' : ` · 涨跌 <b class="${skCls(sum.pct)}">${skPct(sum.pct)}</b>`}<i class="x" title="删除模拟买入">✕</i></span>`;
     const x = $('.chips .rec .x', fDet);
-    if (x) x.onclick = () => { skSetSims(g, it.c, []); renderSim(); };
+    if (x) x.onclick = e => { e.stopPropagation(); clearSim(); };
     const add = $('.sim-add', fDet);
     add.textContent = sum ? '修改' : '＋ 模拟买入';
     add.title = sum ? '修改这笔模拟买入的价格和金额' : '填买入价（金额可不填，不填只算涨跌），K 线上画一条虚线（只记在当前分组）';
+    // 表单开着时删除放在表单里，栏上的先藏起来，避免两个「删除」
+    const editing = !$('.sk-simform', fDet).hidden;
+    $('.sim-del', fDet).hidden = !sum || editing;
+    $('.f-del', fDet).hidden = !sum || !editing;
     if (chart) chart.setMarks(sum ? [{ p: sum.cost }] : []);
   };
   /* 已自选：详情页不再提供改分组入口（列表页就能管）。
@@ -1917,13 +1923,17 @@ function mountStocks(body) {
   };
   const bindSimForm = () => {
     const form = $('.sk-simform', fDet), add = $('.sim-add', fDet), fP = $('.f-p', form), fA = $('.f-a', form);
-    const close = () => { form.hidden = true; add.hidden = false; };
+    const close = () => { form.hidden = true; add.hidden = false; renderSim(); };
+    clearSim = () => { skSetSims(curG(), cur.c, []); close(); };
+    $('.sim-del', fDet).onclick = clearSim;
+    $('.f-del', form).onclick = clearSim;
     add.onclick = () => {
       // 已经有了就带出原来的价格和金额来改；没有就默认现价
       const q = quotes.get(cur.c), sum = skSimSum(curG(), cur.c, null), fix = v => +v.toFixed(skDec(cur.m, Math.abs(v)));
       fP.value = sum ? fix(sum.cost) : q && q.price != null ? fix(q.price) : '';
       fA.value = sum && sum.amt != null ? +sum.amt.toFixed(2) : '';
       form.hidden = false; add.hidden = true;
+      renderSim();
       fP.focus(); fP.select();
     };
     $('.f-no', form).onclick = close;
@@ -1933,7 +1943,7 @@ function mountStocks(body) {
       if (fA.value.trim() && !(a > 0)) return fA.focus();
       // 金额可不填：不填就只记买入价、只算涨跌；填了股数按 金额 / 买入价 折算（可以是小数），算盈亏金额。只存一笔，有旧的就覆盖
       skSetSims(curG(), cur.c, [a > 0 ? { id: Date.now(), p, a, q: a / p } : { id: Date.now(), p }]);
-      close(); renderSim();
+      close();
     };
     form.onkeydown = e => {
       e.stopPropagation();   // Esc 只关表单，不退出详情
