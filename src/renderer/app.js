@@ -1854,7 +1854,7 @@ function mountStocks(body) {
         <div class="sk-simform" hidden>
           <label>买入价<input type="number" step="any" min="0" class="f-p"></label>
           <label>买入金额<input type="number" step="any" min="0" class="f-a" placeholder="可不填"></label>
-          <span class="sk-btn pri f-ok">确定</span><span class="sk-btn f-no">取消</span><span class="sk-btn danger f-del" hidden>删除</span>
+          <span class="sk-btn pri f-ok">确定</span><span class="sk-btn f-no">取消</span>
         </div>
       </div>
       <div class="sk-tfs">${tfs.map(([k, n]) => `<i data-v="${k}">${n}</i>`).join('')}</div>
@@ -1890,7 +1890,7 @@ function mountStocks(body) {
   /* 删掉当前分组里这一笔模拟买入，并收起表单。bindSimForm 里赋上真正的实现（要先关表单再重画） */
   let clearSim = () => {};
   /* 模拟买入栏：每只股票在每个分组里只有一笔模拟买入（买入价 + 金额）。没有时按钮是「＋ 模拟买入」，
-   * 有了就只显示这一笔，按钮变成「修改」，旁边和表单里都有「删除」（记录上的 ✕ 也是删）。
+   * 有了就只显示这一笔，按钮变成「修改」，「删除」一直留在这一行（点进表单里不再放删除；记录上的 ✕ 也是删）。
    * 老版本可能存了好几笔：显示时合成一笔（成本按股数加权、金额相加），一改就存成一笔。
    * 记录按当前分组存（skSimG[分组][代码]），换个分组进来是另一套；不跟自选绑：没加自选的也能先记 */
   const renderSim = () => {
@@ -1904,10 +1904,7 @@ function mountStocks(body) {
     const add = $('.sim-add', fDet);
     add.textContent = sum ? '修改' : '＋ 模拟买入';
     add.title = sum ? '修改这笔模拟买入的价格和金额' : '填买入价（金额可不填，不填只算涨跌），K 线上画一条虚线（只记在当前分组）';
-    // 表单开着时删除放在表单里，栏上的先藏起来，避免两个「删除」
-    const editing = !$('.sk-simform', fDet).hidden;
-    $('.sim-del', fDet).hidden = !sum || editing;
-    $('.f-del', fDet).hidden = !sum || !editing;
+    $('.sim-del', fDet).hidden = !sum;
     if (chart) chart.setMarks(sum ? [{ p: sum.cost }] : []);
   };
   /* 已自选：详情页不再提供改分组入口（列表页就能管）。
@@ -1926,7 +1923,6 @@ function mountStocks(body) {
     const close = () => { form.hidden = true; add.hidden = false; renderSim(); };
     clearSim = () => { skSetSims(curG(), cur.c, []); close(); };
     $('.sim-del', fDet).onclick = clearSim;
-    $('.f-del', form).onclick = clearSim;
     add.onclick = () => {
       // 已经有了就带出原来的价格和金额来改；没有就默认现价
       const q = quotes.get(cur.c), sum = skSimSum(curG(), cur.c, null), fix = v => +v.toFixed(skDec(cur.m, Math.abs(v)));
