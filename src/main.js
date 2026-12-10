@@ -510,14 +510,16 @@ function createTray() {
   tray.on('right-click', () => tray.setContextMenu(build()));
   tray.on('double-click', () => send('edit', true));
 }
-// 开发态 process.execPath 是 electron.exe，要把项目目录作为参数带上
-const loginArgs = () => app.isPackaged ? {} : { path: process.execPath, args: [ROOT] };
+// 开发态 exe 是 DeskHome.exe（见 scripts/brand-dev-exe.js）。Electron 据此把
+// app.isPackaged 判成 true，若因此省略参数，Run 里就只有 exe，开机进入欢迎页。
+// process.defaultApp 才表示「把项目目录交给 electron 启动」。详见 login-item.js。
+const { loginItemOptions, loginItemNeedsHeal } = require('./login-item');
+const loginArgs = () => loginItemOptions({ defaultApp: process.defaultApp, execPath: process.execPath, appRoot: ROOT });
 // 自愈：Run 项存在但缺项目目录参数时，开机会弹 Electron 欢迎页而不是桌面，这里每次启动自动补全
 function healLoginItem() {
-  if (app.isPackaged) return;
   try {
     const items = app.getLoginItemSettings().launchItems || [];
-    if (items.length && !items.some(i => (i.args || []).includes(ROOT)))
+    if (loginItemNeedsHeal({ defaultApp: process.defaultApp, launchItems: items, appRoot: ROOT }))
       app.setLoginItemSettings({ ...loginArgs(), openAtLogin: true });
   } catch (e) { log('healLoginItem', e.message); }
 }
