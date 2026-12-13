@@ -535,6 +535,10 @@ function loginItemNeedsHeal(cmd, exe, root) {
 }
 function healLoginItem() {
   if ((app.isPackaged && !process.defaultApp) || process.platform !== 'win32') return;
+  // 测试/调试窗口不写开机启动项：工作副本和主仓库共用 DeskHome.exe，测试进程一旦补全，会把真实启动项改成工作副本路径
+  if (WINDOW_MODE || process.env.DESK_USERDATA || process.env.DESK_SHOT) return;
+  // 再加一道：只有主仓库自己启动时才补全，工作副本目录一律不写
+  if (normWinPath(ROOT) !== normWinPath('C:\\projects-grok\\Desktop Small Home')) return;
   try {
     // Electron 44 的 getLoginItemSettings().launchItems 实测一直是空数组，原来的判断永远不成立。
     // 改为直接读注册表 Run 项。值名是 AppUserModelID（electron.app.<exe 的 ProductName>，即 electron.app.桌面小家），
