@@ -511,14 +511,47 @@ function createTray() {
   tray.on('double-click', () => send('edit', true));
 }
 // 开发态 process.execPath 是 electron.exe，要把项目目录作为参数带上
-const loginArgs = () => app.isPackaged ? {} : { path: process.execPath, args: [ROOT] };
+// 开发态用改名后的 DeskHome.exe 启动时，Electron 44 的 app.isPackaged 实测为 true，但 process.defaultApp 为 true。
+// 按 isPackaged 判断会漏掉项目目录参数，开机自启就会弹出 Electron 默认页。
+const loginArgs = () => (app.isPackaged && !process.defaultApp) ? {} : { path: process.execPath, args: [ROOT] };
 // 自愈：Run 项存在但缺项目目录参数时，开机会弹 Electron 欢迎页而不是桌面，这里每次启动自动补全
+// 按 Windows 命令行规则拆成 [程序, ...参数]，去掉外层引号
+function splitWinCmd(cmd) {
+  return (String(cmd || '').match(/"[^"]*"|\S+/g) || []).map(s => s.replace(/^"|"$/g, ''));
+}
+const normWinPath = p => String(p || '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+// 启动项指向本 exe、且参数里没有项目目录 ROOT 时，才需要补全（大小写、斜杠、结尾反斜杠、引号都忽略）
+function loginItemNeedsHeal(cmd, exe, root) {
+  const s = String(cmd || '').trim();
+  let parts = splitWinCmd(s);
+  if (!parts.length) return false;
+  if (normWinPath(parts[0]) !== normWinPath(exe)) {
+    // exe 没加引号而路径里有空格时，按空格拆会拆坏，改按「以本 exe 路径开头」判断
+    const ns = s.replace(/\//g, '\\').toLowerCase(), ne = normWinPath(exe);
+    if (!ns.startsWith(ne) || (ns.length > ne.length && !/\s/.test(ns[ne.length]))) return false;
+    parts = [exe, ...splitWinCmd(s.slice(ne.length))];
+  }
+  return !parts.slice(1).some(a => normWinPath(a) === normWinPath(root));
+}
 function healLoginItem() {
-  if (app.isPackaged) return;
+  if ((app.isPackaged && !process.defaultApp) || process.platform !== 'win32') return;
   try {
-    const items = app.getLoginItemSettings().launchItems || [];
-    if (items.length && !items.some(i => (i.args || []).includes(ROOT)))
-      app.setLoginItemSettings({ ...loginArgs(), openAtLogin: true });
+    // Electron 44 的 getLoginItemSettings().launchItems 实测一直是空数组，原来的判断永远不成立。
+    // 改为直接读注册表 Run 项。值名是 AppUserModelID（electron.app.<exe 的 ProductName>，即 electron.app.桌面小家），
+    // 不是 package.json 的 name，所以按名字读不到时，再试 electron.app.<app.getName()>。
+    const sub = 'Software\\Microsoft\\Windows\\CurrentVersion\\Run';
+    let name = 'electron.app.桌面小家';
+    let cmd = regGetHKCU(sub, name);
+    if (cmd == null) {
+      name = 'electron.app.' + app.getName();
+      cmd = regGetHKCU(sub, name);
+    }
+    if (cmd == null || !loginItemNeedsHeal(cmd, process.execPath, ROOT)) return;   // 不存在、不是本 exe、或已带目录：不动
+    // 用户在任务管理器「启动应用」里禁用过（StartupApproved 首字节不是 02/00）就不写回，免得被重新启用
+    const bin = regGetBinaryHKCU('Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run', name);
+    if (bin && bin.length && bin[0] !== 0x02 && bin[0] !== 0x00) return;
+    app.setLoginItemSettings({ ...loginArgs(), openAtLogin: true });
+    log('healLoginItem', '已补全开机启动项的项目目录参数');
   } catch (e) { log('healLoginItem', e.message); }
 }
 
@@ -561,6 +594,13 @@ function regGetDwordHKCU(sub, name) {
   const cb = [4], buf = Buffer.alloc(4);
   if (regGetValueW(-2147483647, sub, name, 0x10, [0], buf, cb) !== 0) return null;
   return buf.readUInt32LE(0);
+}
+// 读 REG_BINARY，没有这个值返回 null（RRF_RT_REG_BINARY = 0x08）
+function regGetBinaryHKCU(sub, name) {
+  if (!regGetValueW) return null;
+  const cb = [256], buf = Buffer.alloc(cb[0]);
+  if (regGetValueW(-2147483647, sub, name, 0x08, [0], buf, cb) !== 0) return null;
+  return buf.subarray(0, cb[0]);
 }
 // 默认动词被改成 open 且 open\command 不是 explorer 本身，才算设了第三方文件管理器
 function folderHandler(isDrive) {
