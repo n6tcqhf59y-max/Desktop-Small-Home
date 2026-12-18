@@ -510,10 +510,12 @@ function createTray() {
   tray.on('right-click', () => tray.setContextMenu(build()));
   tray.on('double-click', () => send('edit', true));
 }
-// 开发态 process.execPath 是 electron.exe，要把项目目录作为参数带上
-// 开发态用改名后的 DeskHome.exe 启动时，Electron 44 的 app.isPackaged 实测为 true，但 process.defaultApp 为 true。
-// 按 isPackaged 判断会漏掉项目目录参数，开机自启就会弹出 Electron 默认页。
-const loginArgs = () => (app.isPackaged && !process.defaultApp) ? {} : { path: process.execPath, args: [ROOT] };
+// 开发态 exe 是 DeskHome.exe（见 scripts/brand-dev-exe.js）。Electron 据此把
+// app.isPackaged 判成 true，若因此省略参数，Run 里就只有 exe，开机进入欢迎页。
+// process.defaultApp 才表示「把项目目录交给 electron 启动」。详见 login-item.js。
+// login-item.js 会检查 exe 和项目目录都是绝对路径。
+const { loginItemOptions } = require('./login-item');
+const loginArgs = () => loginItemOptions({ defaultApp: process.defaultApp, execPath: process.execPath, appRoot: ROOT });
 // 自愈：Run 项存在但缺项目目录参数时，开机会弹 Electron 欢迎页而不是桌面，这里每次启动自动补全
 // 按 Windows 命令行规则拆成 [程序, ...参数]，去掉外层引号
 function splitWinCmd(cmd) {
